@@ -68,7 +68,9 @@ class LoginPayload(BaseModel):
 def _verify_internal_key(x_internal_key: str | None) -> None:
     if not INTERNAL_API_KEY:
         return
-    if not x_internal_key or not secrets.compare_digest(x_internal_key, INTERNAL_API_KEY):
+    if not x_internal_key or not secrets.compare_digest(
+        x_internal_key.encode("utf-8"), INTERNAL_API_KEY.encode("utf-8")
+    ):
         raise HTTPException(status_code=403, detail="API key interna inválida o faltante.")
 
 
