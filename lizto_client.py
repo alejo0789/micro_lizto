@@ -672,20 +672,33 @@ class LiztoClient:
             if not isinstance(it, dict):
                 continue
             prices = it.get("prices") or []
-            # Pick price row matching location_id if available, otherwise first active price
+            def _dur_minutes(price_row: dict[str, Any]) -> int:
+                try:
+                    parts = str(price_row.get("duration") or "01:00:00").split(":")
+                    val = int(parts[0]) * 60 + int(parts[1])
+                    return val if val > 0 else 0
+                except Exception:
+                    return 0
+
+            valid_prices = [p for p in prices if isinstance(p, dict) and float(p.get("retail_price") or 0) > 0]
+            candidates = valid_prices or [p for p in prices if isinstance(p, dict)]
+
+            # Prefer: 1) active + matching location, 2) active global, 3) >= 30min + matching/global, 4) longest duration
             picked = None
-            for p in prices:
-                if isinstance(p, dict) and p.get("active", True):
-                    if p.get("location_id") == loc_id:
-                        picked = p
-                        break
-            if picked is None:
-                for p in prices:
-                    if isinstance(p, dict) and p.get("active", True):
-                        picked = p
-                        break
-            if picked is None and prices and isinstance(prices[0], dict):
-                picked = prices[0]
+            for predicate in (
+                lambda p: p.get("active") and p.get("location_id") == loc_id,
+                lambda p: p.get("active") and p.get("location_id") is None,
+                lambda p: p.get("active"),
+                lambda p: _dur_minutes(p) >= 30 and p.get("location_id") == loc_id,
+                lambda p: _dur_minutes(p) >= 30 and p.get("location_id") is None,
+                lambda p: _dur_minutes(p) >= 30,
+                lambda p: p.get("location_id") == loc_id,
+            ):
+                picked = next((p for p in candidates if predicate(p)), None)
+                if picked is not None:
+                    break
+            if picked is None and candidates:
+                picked = candidates[0]
 
             duration_str = str((picked or {}).get("duration") or "01:00:00")
             duration_min = 60
@@ -720,76 +733,149 @@ class LiztoClient:
         register_id: int | None = None,
     ) -> list[dict[str, Any]]:
         loc_id = location_id if location_id is not None else self.default_location_id
-        staff_list = self.get_staff(location_id=loc_id, register_id=register_id)
-
-        # Requested slot window
         t_clean = time_str.strip()[:5]
         req_start = datetime.strptime(f"{date_str} {t_clean}", "%Y-%m-%d %H:%M")
         req_end = req_start + timedelta(minutes=max(15, int(duration_minutes or 60)))
 
-        busy_staff_ids: dict[int, list[str]] = {}
-        try:
-            payload = self._api_post(
-                "/api/v1/calendars/events/view",
-                json_body={
-                    "load_location": True,
-                    "date": date_str,
-                    "start": date_str,
-                    "end": date_str,
-                    "view_type": "resourceView",
-                    "location_id": loc_id,
-                },
-                location_id=loc_id,
-                register_id=register_id,
-            )
-            result = (payload.get("data") or {}).get("result") or payload.get("data") or {}
-            events = result.get("events") if isinstance(result, dict) else (result if isinstance(result, list) else [])
-            if isinstance(events, dict):
-                events = list(events.values())
-            for ev in events or []:
-                if not isinstance(ev, dict):
-                    continue
-                ev_staff_id = ev.get("staff_id") or ev.get("resourceId")
-                if ev_staff_id is None:
-                    continue
+        payload = self._api_post(
+            "/api/v1/calendars/events/view",
+            json_body={
+                "load_location": True,
+                "date": date_str,
+                "start": date_str,
+                "end": date_str,
+                "view_type": "resourceView",
+                "location_id": loc_id,
+            },
+            location_id=loc_id,
+            register_id=register_id,
+        )
+        result = (payload.get("data") or {}).get("result") or payload.get("data") or {}
+        if not isinstance(result, dict):
+            result = {}
+
+        # 1. Specialists working that day (excluding "Primero Disponible" id=1 and day-off staff)
+        unavailable_ids: set[int] = set()
+        for u in result.get("staff_not_available_day") or []:
+            if isinstance(u, dict) and u.get("id") is not None:
                 try:
-                    sid = int(ev_staff_id)
+                    unavailable_ids.add(int(u["id"]))
                 except (TypeError, ValueError):
-                    continue
-                ev_start_raw = str(ev.get("start") or ev.get("start_date") or "").replace("T", " ")[:16]
-                ev_end_raw = str(ev.get("end") or ev.get("end_date") or "").replace("T", " ")[:16]
-                if len(ev_start_raw) < 16 or len(ev_end_raw) < 16:
-                    continue
+                    pass
+
+        raw_staff = result.get("staff") or []
+        working_staff: list[dict[str, Any]] = []
+        cal_to_staff_id: dict[int, int] = {}
+        for s in raw_staff:
+            if not isinstance(s, dict):
+                continue
+            sid_raw = s.get("id")
+            if sid_raw is None:
+                continue
+            sid = int(sid_raw)
+            if sid == 1 or sid in unavailable_ids or not s.get("active", True):
+                continue
+            full_name = (
+                s.get("full_name")
+                or f"{s.get('first_name') or ''} {s.get('last_name') or ''}".strip()
+            )
+            cal_id = s.get("calendar_id")
+            if cal_id is not None:
+                cal_to_staff_id[int(cal_id)] = sid
+            working_staff.append(
+                {
+                    "id": sid,
+                    "full_name": full_name,
+                    "active": True,
+                    "calendar_id": cal_id,
+                }
+            )
+
+        # Fallback to full staff list if events/view didn't return staff
+        if not working_staff:
+            for s in self.get_staff(location_id=loc_id, register_id=register_id):
+                if s.get("active", True) and s.get("id") != 1 and s.get("id") not in unavailable_ids:
+                    sid = int(s["id"])
+                    if s.get("calendar_id") is not None:
+                        cal_to_staff_id[int(s["calendar_id"])] = sid
+                    working_staff.append(s)
+
+        # 2. Parse all events (reservations by calendar_id + blocks by block_time_staff[].staff_id)
+        events_by_staff: dict[int, list[dict[str, str]]] = {}
+
+        def _add_ev(sid: int, ev_start_hm: str, ev_end_hm: str, title: str, kind: str) -> None:
+            if len(ev_start_hm) < 5 or len(ev_end_hm) < 5:
+                return
+            if ev_start_hm == "00:00" and ev_end_hm == "00:00":
+                return
+            events_by_staff.setdefault(sid, []).append(
+                {
+                    "start": ev_start_hm[:5],
+                    "end": ev_end_hm[:5],
+                    "title": title,
+                    "kind": kind,
+                }
+            )
+
+        for ev in (result.get("events") or []) + (result.get("events_block_all_day") or []):
+            if not isinstance(ev, dict):
+                continue
+            if ev.get("is_canceled") or not ev.get("active", True):
+                continue
+            # Ignore cancelled state (id=3)
+            if ev.get("state_id") == 3:
+                continue
+
+            ev_title = str(ev.get("title") or "Ocupado").strip()
+            blocks = ev.get("block_time_staff")
+            if isinstance(blocks, list) and blocks:
+                for blk in blocks:
+                    if not isinstance(blk, dict) or blk.get("staff_id") is None:
+                        continue
+                    try:
+                        b_sid = int(blk["staff_id"])
+                    except (TypeError, ValueError):
+                        continue
+                    b_start = str(blk.get("time_from") or ev.get("start") or "")[:5]
+                    b_end = str(blk.get("time_to") or ev.get("end") or "")[:5]
+                    if blk.get("all_day"):
+                        b_start, b_end = "07:00", "20:00"
+                    _add_ev(b_sid, b_start, b_end, ev_title or "Bloqueo", "block")
+                continue
+
+            if ev.get("is_reservation"):
+                cal_id = ev.get("calendar_id")
+                if cal_id is not None:
+                    mapped_sid = cal_to_staff_id.get(int(cal_id))
+                    if mapped_sid is not None:
+                        s_hm = str(ev.get("start") or "")[:5]
+                        e_hm = str(ev.get("end") or "")[:5]
+                        _add_ev(mapped_sid, s_hm, e_hm, ev_title, "reservation")
+
+        # 3. Compute overlap conflicts for each working specialist
+        enriched: list[dict[str, Any]] = []
+        for s in working_staff:
+            sid = int(s["id"])
+            staff_events = sorted(events_by_staff.get(sid) or [], key=lambda e: e["start"])
+            conflicts: list[str] = []
+            for ev in staff_events:
                 try:
-                    ev_start = datetime.strptime(ev_start_raw, "%Y-%m-%d %H:%M")
-                    ev_end = datetime.strptime(ev_end_raw, "%Y-%m-%d %H:%M")
+                    ev_start = datetime.strptime(f"{date_str} {ev['start']}", "%Y-%m-%d %H:%M")
+                    ev_end = datetime.strptime(f"{date_str} {ev['end']}", "%Y-%m-%d %H:%M")
                 except ValueError:
                     continue
-                # Overlap check: req_start < ev_end and req_end > ev_start
                 if req_start < ev_end and req_end > ev_start:
-                    title = str(ev.get("title") or "Ocupado").strip()
-                    busy_staff_ids.setdefault(sid, []).append(f"{ev_start_raw[11:16]}-{ev_end_raw[11:16]} ({title})")
-        except Exception:
-            # If calendar events endpoint fails, still return all active staff marked available=None
-            return [
-                {**s, "available": True, "conflicts": []}
-                for s in staff_list
-                if s.get("active", True)
-            ]
-
-        enriched: list[dict[str, Any]] = []
-        for s in staff_list:
-            if not s.get("active", True):
-                continue
-            sid = int(s["id"]) if s.get("id") is not None else -1
-            conflicts = busy_staff_ids.get(sid) or []
+                    label = "Bloqueo" if ev["kind"] == "block" else ev["title"]
+                    conflicts.append(f"{ev['start']}-{ev['end']} ({label})")
             enriched.append(
                 {
                     **s,
                     "available": len(conflicts) == 0,
                     "conflicts": conflicts,
+                    "events": staff_events,
                 }
             )
+
         enriched.sort(key=lambda x: (not x["available"], x["full_name"].lower()))
         return enriched
 
@@ -888,9 +974,27 @@ class LiztoClient:
                 register_id=reg_id,
             )
             pm_items = (((pm_payload.get("data") or {}).get("result") or {}).get("items")) or []
+            allowed_slugs = {
+                "bank_deposit_bancolombia": ("Bancolombia", 0),
+                "custom_nequi": ("Nequi", 1),
+                "cash": ("Efectivo", 2),
+                "custom_addi": ("Addi", 3),
+            }
+            filtered: list[tuple[int, dict[str, Any]]] = []
             for it in pm_items:
-                if isinstance(it, dict) and it.get("active", True):
-                    pay_methods.append({"id": it.get("id"), "name": (it.get("name") or "").strip(), "slug": it.get("slug") or ""})
+                if not isinstance(it, dict) or not it.get("active", True):
+                    continue
+                slug = str(it.get("slug") or "").strip().lower()
+                if slug in allowed_slugs:
+                    label, order = allowed_slugs[slug]
+                    filtered.append((order, {"id": it.get("id"), "name": label, "slug": slug}))
+            if filtered:
+                filtered.sort(key=lambda pair: pair[0])
+                pay_methods = [item for _, item in filtered]
+            else:
+                for it in pm_items:
+                    if isinstance(it, dict) and it.get("active", True):
+                        pay_methods.append({"id": it.get("id"), "name": (it.get("name") or "").strip(), "slug": it.get("slug") or ""})
         except Exception:
             pass
 
