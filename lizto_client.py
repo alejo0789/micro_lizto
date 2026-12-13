@@ -968,17 +968,17 @@ class LiztoClient:
         pay_methods: list[dict[str, Any]] = []
         try:
             pm_payload = self._api_get(
-                "/api/v1/company/invoice_pay_methods",
-                params={"query": json.dumps({"active": {"eq": True}, "_limit": 100, "_orderBy": ["name"]}, separators=(",", ":"))},
+                "/api/v1/company/pay_methods",
+                params={"query": json.dumps({"_limit": 100}, separators=(",", ":"))},
                 location_id=loc_id,
                 register_id=reg_id,
             )
             pm_items = (((pm_payload.get("data") or {}).get("result") or {}).get("items")) or []
             allowed_slugs = {
-                "bank_deposit_bancolombia": ("Bancolombia", 0),
-                "custom_nequi": ("Nequi", 1),
+                "transferencia-bancolombia": ("Bancolombia", 0),
+                "nequi": ("Nequi", 1),
                 "cash": ("Efectivo", 2),
-                "custom_addi": ("Addi", 3),
+                "addi": ("Addi", 3),
             }
             filtered: list[tuple[int, dict[str, Any]]] = []
             for it in pm_items:
@@ -1047,46 +1047,92 @@ class LiztoClient:
         pay_method_id: int,
         voucher_category_id: int | None = None,
         note: str = "",
+        payment_verification_code: str = "",
         location_id: int | None = None,
         register_id: int | None = None,
     ) -> dict[str, Any]:
+        import secrets as _secrets
+
         loc_id = location_id if location_id is not None else self.default_location_id
         reg_id = register_id if register_id is not None else self.default_register_id
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        amt = float(amount)
+        now = datetime.now()
+        now_str = now.strftime("%Y-%m-%d %H:%M:%S")
+        expires_at = (now + timedelta(days=182)).strftime("%Y-%m-%d")
+        amt = int(round(float(amount))) if float(amount).is_integer() else float(amount)
+        note_txt = note.strip() or None
+        verif_code = payment_verification_code.strip()
+
+        if verif_code:
+            # Verify approval code against Lizto before creating the transaction
+            v_resp = self._api_post(
+                "/api/v1/transactions/bill/verifyPaymentCode",
+                json_body={"payment_code": verif_code},
+                location_id=loc_id,
+                register_id=reg_id,
+            )
+            is_valid = bool(((v_resp.get("data") or {}).get("result") or {}).get("is_valid"))
+            if not is_valid:
+                raise LiztoError(
+                    f"El código de aprobación '{verif_code}' no es válido o no está registrado en Lizto para este método de pago."
+                )
 
         detail_item: dict[str, Any] = {
-            "type": "voucher",
-            "item_type": "VOUCHER",
-            "type_voucher": "NORMAL",
+            "id": _secrets.token_hex(5),
+            "rent_rented": False,
+            "_isNew": True,
+            "_isEdited": False,
+            "item_price": amt,
+            "final_price": amt,
+            "discount_locked": False,
             "quantity": 1,
-            "price": amt,
-            "unit_price": amt,
-            "total": amt,
-            "discount": 0,
+            "is_award": False,
+            "sales_points": 0,
+            "type_sales_points": "NONE",
+            "discount": None,
+            "award_points": 0,
+            "is_voucher": True,
+            "from_plan": False,
+            "from_combo": False,
+            "expires_period": "months_6",
+            "expires_at": expires_at,
+            "gift_id": None,
+            "type_voucher": "NORMAL",
+            "voucher_notes": note_txt,
             "category_id": int(voucher_category_id) if voucher_category_id is not None else None,
-            "voucher_notes": note.strip() or "Abono cita desde CRM",
-            "description": note.strip() or "Abono cita desde CRM",
+            "user_id": self._user_id,
+            "tax_id": None,
+            "tax_rate": 0,
+            "external_consumer_products": [],
         }
+
+        payment_item: dict[str, Any] = {
+            "pay_method_id": int(pay_method_id),
+            "price": amt,
+            "date": now_str,
+            "user_id": self._user_id,
+        }
+        if verif_code:
+            payment_item["payment_verification_code"] = verif_code
 
         body: dict[str, Any] = {
             "customer_id": int(customer_id),
-            "description": note.strip() or "Abono cita desde CRM",
-            "generate_as_electronic": False,
-            "discount": {"type": "VALUE", "value": 0},
+            "description": note_txt or "",
+            "generate_as_electronic": None,
+            "contact_id": None,
+            "discount": None,
+            "tax_id": None,
             "date": now_str,
             "register_id": int(reg_id),
             "location_id": int(loc_id),
             "details": [detail_item],
             "details_deleted": [],
-            "payments": [
-                {
-                    "invoice_pay_method_id": int(pay_method_id),
-                    "pay_method_id": int(pay_method_id),
-                    "value": amt,
-                    "amount": amt,
-                    "reference": note.strip() or "",
-                }
+            "payments": [payment_item],
+            "customer_address": None,
+            "on_hold": False,
+            "_with_a": [
+                "customer_info",
+                "payments_voucher_code",
+                "payments_credit_note_full_consecutive",
             ],
         }
 
@@ -1101,7 +1147,7 @@ class LiztoClient:
             result = {}
         return {
             "id": result.get("id"),
-            "full_consecutive": result.get("full_consecutive"),
+            "full_consecutive": result.get("full_consecutive") or result.get("consecutive"),
             "total": result.get("total") or amt,
             "raw": result,
         }

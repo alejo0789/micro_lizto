@@ -95,6 +95,7 @@ class CreateDepositPayload(BaseModel):
     pay_method_id: int
     voucher_category_id: int | None = None
     note: str = ""
+    payment_verification_code: str = ""
     location_id: int | None = None
 
 
@@ -764,6 +765,7 @@ def create_deposit(
             pay_method_id=payload.pay_method_id,
             voucher_category_id=payload.voucher_category_id,
             note=payload.note,
+            payment_verification_code=payload.payment_verification_code,
             location_id=loc.id,
             register_id=loc.register_id,
         )
