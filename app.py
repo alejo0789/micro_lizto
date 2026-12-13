@@ -1,0 +1,514 @@
+from __future__ import annotations
+
+import csv
+import io
+import json
+import os
+import secrets
+import threading
+import time
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from lizto_client import (
+    LiztoAuthError,
+    LiztoClient,
+    LiztoError,
+    LocationConfig,
+    group_by_customer,
+    load_locations,
+)
+
+BASE_DIR = Path(__file__).resolve().parent
+STATIC_DIR = BASE_DIR / "static"
+CACHE_DIR = BASE_DIR / "data_cache"
+CACHE_DIR.mkdir(exist_ok=True)
+
+INTERNAL_API_KEY = os.getenv("LIZTO_INTERNAL_API_KEY", "").strip()
+SESSION_TTL = int(os.getenv("LIZTO_SESSION_TTL", "14400"))  # 4 hours idle TTL
+
+app = FastAPI(title="Lizto · Consulta de Clientes por Especialista", version="2.0.0")
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+LOCATIONS: list[LocationConfig] = load_locations()
+LOCATIONS_BY_ID: dict[int, LocationConfig] = {loc.id: loc for loc in LOCATIONS}
+DEFAULT_LOCATION = LOCATIONS[0]
+
+# Fallback client for standalone local usage when .env credentials are configured
+# and no X-Lizto-Session header is sent.
+_default_client = LiztoClient(
+    default_location_id=DEFAULT_LOCATION.id,
+    default_register_id=DEFAULT_LOCATION.register_id,
+)
+
+# Per-user in-memory session pool: token -> {client, email, user_uuid, tenant_slug, created_at, last_used}
+_sessions_lock = threading.RLock()
+_sessions: dict[str, dict[str, Any]] = {}
+
+# Simple in-memory + disk TTL cache to stay well under Lizto's rate limits.
+_STAFF_CACHE_TTL = 86400  # 24 hours (specialists rarely change)
+_REPORT_CACHE_TTL = 300   # 5 min
+_staff_cache: dict[int, tuple[float, list[dict[str, Any]]]] = {}
+_report_cache: dict[tuple[str, int, int | None, str, str], tuple[float, dict[str, Any]]] = {}
+
+
+class LoginPayload(BaseModel):
+    email: str
+    password: str
+    location_id: int | None = None
+    tenant_slug: str | None = None
+
+
+def _verify_internal_key(x_internal_key: str | None) -> None:
+    if not INTERNAL_API_KEY:
+        return
+    if not x_internal_key or not secrets.compare_digest(x_internal_key, INTERNAL_API_KEY):
+        raise HTTPException(status_code=403, detail="API key interna inválida o faltante.")
+
+
+def _cleanup_expired_sessions() -> None:
+    now = time.time()
+    with _sessions_lock:
+        expired = [
+            tok for tok, entry in _sessions.items() if (now - entry["last_used"]) > SESSION_TTL
+        ]
+        for tok in expired:
+            _sessions.pop(tok, None)
+
+
+def _resolve_session(
+    x_lizto_session: str | None,
+) -> tuple[LiztoClient, str]:
+    """Return (LiztoClient, cache_scope) for the request."""
+    _cleanup_expired_sessions()
+
+    if x_lizto_session:
+        with _sessions_lock:
+            entry = _sessions.get(x_lizto_session)
+            if not entry:
+                raise HTTPException(
+                    status_code=401,
+                    detail="La sesión de Lizto expiró o no existe. Inicia sesión nuevamente.",
+                )
+            entry["last_used"] = time.time()
+            scope = entry.get("user_uuid") or entry.get("email") or x_lizto_session[:12]
+            return entry["client"], str(scope)
+
+    # Standalone fallback (only when internal API key is not enforced and .env has creds)
+    if not INTERNAL_API_KEY and _default_client.email and _default_client.password:
+        return _default_client, "default"
+
+    raise HTTPException(
+        status_code=401,
+        detail="Se requiere iniciar sesión en Lizto (header X-Lizto-Session).",
+    )
+
+
+def _staff_cache_file(location_id: int) -> Path:
+    return CACHE_DIR / f"staff_{location_id}.json"
+
+
+def _load_staff_from_disk(location_id: int) -> tuple[float, list[dict[str, Any]]] | None:
+    path = _staff_cache_file(location_id)
+    if not path.exists():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        ts = float(payload.get("ts", 0))
+        items = payload.get("items") or []
+        if items and (time.time() - ts) < _STAFF_CACHE_TTL:
+            return ts, items
+    except Exception:
+        pass
+    return None
+
+
+def _save_staff_to_disk(location_id: int, items: list[dict[str, Any]]) -> None:
+    try:
+        _staff_cache_file(location_id).write_text(
+            json.dumps({"ts": time.time(), "items": items}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+
+
+def _resolve_location(location_id: int | None) -> LocationConfig:
+    if location_id is None:
+        return DEFAULT_LOCATION
+    loc = LOCATIONS_BY_ID.get(location_id)
+    if not loc:
+        raise HTTPException(status_code=400, detail=f"Sede no configurada: {location_id}")
+    return loc
+
+
+def _locations_payload() -> dict[str, Any]:
+    return {
+        "default_location_id": DEFAULT_LOCATION.id,
+        "locations": [
+            {"id": loc.id, "register_id": loc.register_id, "name": loc.name} for loc in LOCATIONS
+        ],
+        "today": date.today().isoformat(),
+    }
+
+
+def _validate_iso_date(value: str, field_name: str) -> str:
+    try:
+        parsed = date.fromisoformat(value)
+        return parsed.isoformat()
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400, detail=f"Fecha inválida en '{field_name}'. Usa formato YYYY-MM-DD."
+        ) from exc
+
+
+def _fetch_report_data(
+    lizto_client: LiztoClient,
+    cache_scope: str,
+    loc: LocationConfig,
+    staff_id: int | None,
+    date_from: str,
+    date_to: str,
+    refresh: bool = False,
+) -> dict[str, Any]:
+    cache_key = (cache_scope, loc.id, staff_id, date_from, date_to)
+    now = time.time()
+
+    if not refresh and cache_key in _report_cache:
+        ts, cached = _report_cache[cache_key]
+        if now - ts < _REPORT_CACHE_TTL:
+            return {**cached, "cached": True}
+
+    raw = lizto_client.get_sales_by_staff(
+        date_from=date_from,
+        date_to=date_to,
+        staff_id=staff_id,
+        location_id=loc.id,
+        register_id=loc.register_id,
+    )
+    details = raw["details"]
+    customers = group_by_customer(details)
+
+    distinct_tx_totals: dict[Any, float] = {}
+    distinct_visits: set[tuple[Any, str]] = set()
+    for row in details:
+        tx_id = row.get("transaction_id")
+        if tx_id is not None and tx_id not in distinct_tx_totals:
+            distinct_tx_totals[tx_id] = float(row.get("transaction_total") or 0)
+        distinct_visits.add((row.get("customer_id"), row.get("visit_day") or ""))
+
+    result = {
+        "location": {"id": loc.id, "register_id": loc.register_id, "name": loc.name},
+        "staff_id": staff_id,
+        "from": date_from,
+        "to": date_to,
+        "summary": {
+            "unique_customers": len(customers),
+            "total_visits": len(distinct_visits),
+            "total_items": round(sum(float(r.get("quantity_sale") or 0) for r in details), 2),
+            "total_amount": round(sum(distinct_tx_totals.values()), 2),
+            "raw_rows": len(details),
+            "pages_fetched": raw["pages_fetched"],
+            "truncated": raw["truncated"],
+        },
+        "customers": customers,
+        "details": details,
+        "cached": False,
+    }
+    _report_cache[cache_key] = (now, result)
+    return result
+
+
+@app.get("/")
+def index() -> FileResponse:
+    return FileResponse(str(STATIC_DIR / "index.html"))
+
+
+@app.get("/health")
+def health() -> dict[str, Any]:
+    _cleanup_expired_sessions()
+    with _sessions_lock:
+        active_sessions = len(_sessions)
+    return {
+        "status": "ok",
+        "version": "2.0.0",
+        "active_sessions": active_sessions,
+        "locations_count": len(LOCATIONS),
+    }
+
+
+@app.post("/api/auth/login")
+def auth_login(
+    payload: LoginPayload,
+    x_internal_key: str | None = Header(default=None, alias="X-Internal-Key"),
+) -> dict[str, Any]:
+    _verify_internal_key(x_internal_key)
+
+    email = payload.email.strip()
+    password = payload.password
+    if not email or not password:
+        raise HTTPException(status_code=400, detail="Debes ingresar correo y contraseña de Lizto.")
+
+    loc = _resolve_location(payload.location_id)
+    user_client = LiztoClient(
+        tenant_slug=payload.tenant_slug or os.getenv("LIZTO_TENANT_SLUG", "large_sas"),
+        email=email,
+        password=password,
+        default_location_id=loc.id,
+        default_register_id=loc.register_id,
+    )
+
+    try:
+        user_client.login(location_id=loc.id, register_id=loc.register_id)
+    except LiztoAuthError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except LiztoError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"No se pudo conectar con Lizto: {exc}") from exc
+
+    token = secrets.token_urlsafe(32)
+    now = time.time()
+    with _sessions_lock:
+        _sessions[token] = {
+            "client": user_client,
+            "email": email,
+            "user_uuid": user_client._user_uuid,
+            "tenant_slug": user_client.tenant_slug,
+            "created_at": now,
+            "last_used": now,
+        }
+
+    return {
+        "session_token": token,
+        "email": email,
+        "user_uuid": user_client._user_uuid,
+        "tenant_slug": user_client.tenant_slug,
+        **_locations_payload(),
+    }
+
+
+@app.post("/api/auth/logout")
+def auth_logout(
+    x_internal_key: str | None = Header(default=None, alias="X-Internal-Key"),
+    x_lizto_session: str | None = Header(default=None, alias="X-Lizto-Session"),
+) -> dict[str, Any]:
+    _verify_internal_key(x_internal_key)
+    if x_lizto_session:
+        with _sessions_lock:
+            _sessions.pop(x_lizto_session, None)
+    return {"ok": True}
+
+
+@app.get("/api/auth/me")
+def auth_me(
+    x_internal_key: str | None = Header(default=None, alias="X-Internal-Key"),
+    x_lizto_session: str | None = Header(default=None, alias="X-Lizto-Session"),
+) -> dict[str, Any]:
+    _verify_internal_key(x_internal_key)
+    _cleanup_expired_sessions()
+    if not x_lizto_session:
+        raise HTTPException(status_code=401, detail="Sin sesión activa de Lizto.")
+    with _sessions_lock:
+        entry = _sessions.get(x_lizto_session)
+        if not entry:
+            raise HTTPException(status_code=401, detail="La sesión de Lizto expiró.")
+        entry["last_used"] = time.time()
+        return {
+            "email": entry["email"],
+            "user_uuid": entry["user_uuid"],
+            "tenant_slug": entry["tenant_slug"],
+            **_locations_payload(),
+        }
+
+
+@app.get("/api/config")
+def get_config(
+    x_internal_key: str | None = Header(default=None, alias="X-Internal-Key"),
+) -> dict[str, Any]:
+    _verify_internal_key(x_internal_key)
+    return _locations_payload()
+
+
+@app.get("/api/staff")
+def get_staff(
+    location_id: int | None = Query(default=None),
+    refresh: bool = Query(default=False),
+    x_internal_key: str | None = Header(default=None, alias="X-Internal-Key"),
+    x_lizto_session: str | None = Header(default=None, alias="X-Lizto-Session"),
+) -> dict[str, Any]:
+    _verify_internal_key(x_internal_key)
+    lizto_client, _ = _resolve_session(x_lizto_session)
+    loc = _resolve_location(location_id)
+    now = time.time()
+
+    if not refresh:
+        if loc.id in _staff_cache:
+            ts, items = _staff_cache[loc.id]
+            if now - ts < _STAFF_CACHE_TTL:
+                return {"location_id": loc.id, "count": len(items), "items": items, "cached": True}
+        disk = _load_staff_from_disk(loc.id)
+        if disk is not None:
+            ts, items = disk
+            _staff_cache[loc.id] = (ts, items)
+            return {"location_id": loc.id, "count": len(items), "items": items, "cached": True}
+
+    try:
+        items = lizto_client.get_staff(location_id=loc.id, register_id=loc.register_id)
+    except LiztoAuthError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except LiztoError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Error consultando especialistas: {exc}") from exc
+
+    _staff_cache[loc.id] = (now, items)
+    _save_staff_to_disk(loc.id, items)
+    return {"location_id": loc.id, "count": len(items), "items": items, "cached": False}
+
+
+@app.get("/api/clients")
+def get_clients(
+    date_from: str = Query(..., alias="from"),
+    date_to: str | None = Query(default=None, alias="to"),
+    staff_id: int | None = Query(default=None),
+    location_id: int | None = Query(default=None),
+    refresh: bool = Query(default=False),
+    x_internal_key: str | None = Header(default=None, alias="X-Internal-Key"),
+    x_lizto_session: str | None = Header(default=None, alias="X-Lizto-Session"),
+) -> dict[str, Any]:
+    _verify_internal_key(x_internal_key)
+    lizto_client, cache_scope = _resolve_session(x_lizto_session)
+    loc = _resolve_location(location_id)
+    d_from = _validate_iso_date(date_from, "from")
+    d_to = _validate_iso_date(date_to or date.today().isoformat(), "to")
+    if d_from > d_to:
+        raise HTTPException(
+            status_code=400, detail="La fecha 'Desde' no puede ser posterior a la fecha 'Hasta'."
+        )
+
+    try:
+        return _fetch_report_data(lizto_client, cache_scope, loc, staff_id, d_from, d_to, refresh=refresh)
+    except LiztoAuthError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except LiztoError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Error consultando el reporte: {exc}") from exc
+
+
+@app.get("/api/clients/export")
+def export_clients(
+    date_from: str = Query(..., alias="from"),
+    date_to: str | None = Query(default=None, alias="to"),
+    staff_id: int | None = Query(default=None),
+    location_id: int | None = Query(default=None),
+    mode: str = Query(default="grouped"),
+    x_internal_key: str | None = Header(default=None, alias="X-Internal-Key"),
+    x_lizto_session: str | None = Header(default=None, alias="X-Lizto-Session"),
+) -> StreamingResponse:
+    _verify_internal_key(x_internal_key)
+    lizto_client, cache_scope = _resolve_session(x_lizto_session)
+    loc = _resolve_location(location_id)
+    d_from = _validate_iso_date(date_from, "from")
+    d_to = _validate_iso_date(date_to or date.today().isoformat(), "to")
+    if d_from > d_to:
+        raise HTTPException(
+            status_code=400, detail="La fecha 'Desde' no puede ser posterior a la fecha 'Hasta'."
+        )
+
+    try:
+        data = _fetch_report_data(lizto_client, cache_scope, loc, staff_id, d_from, d_to, refresh=False)
+    except LiztoAuthError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except LiztoError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    buf = io.StringIO()
+    # UTF-8 BOM so Microsoft Excel renders Spanish accents properly.
+    buf.write("\ufeff")
+    writer = csv.writer(buf, delimiter=";")
+
+    if mode == "detail":
+        writer.writerow(
+            [
+                "Fecha",
+                "Especialista",
+                "Cliente",
+                "Identificación",
+                "Celular",
+                "Ciudad",
+                "Servicio / Producto",
+                "Categoría",
+                "Tipo",
+                "Cantidad",
+                "Documento",
+                "Total Transacción",
+            ]
+        )
+        for r in data["details"]:
+            writer.writerow(
+                [
+                    r["transaction_date"],
+                    r["staff_name"],
+                    r["customer_name"],
+                    r["customer_identification"],
+                    r["cellphone"],
+                    r["city"],
+                    r["item_name"],
+                    r["category_name"],
+                    r["item_type"],
+                    r["quantity_sale"],
+                    r["document"],
+                    r["transaction_total"],
+                ]
+            )
+        filename = f"lizto_detalle_{d_from}_{d_to}.csv"
+    else:
+        writer.writerow(
+            [
+                "Cliente",
+                "Identificación",
+                "Celular",
+                "Teléfono",
+                "Ciudad",
+                "Última visita",
+                "Primera visita",
+                "Visitas",
+                "Items",
+                "Servicios / Productos",
+                "Especialistas",
+                "Total gastado (COP)",
+            ]
+        )
+        for c in data["customers"]:
+            writer.writerow(
+                [
+                    c["customer_name"],
+                    c["customer_identification"],
+                    c["cellphone"],
+                    c["phone"],
+                    c["city"],
+                    c["last_visit"],
+                    c["first_visit"],
+                    c["visit_count"],
+                    c["items_count"],
+                    c["services_summary"],
+                    ", ".join(c["specialists"]),
+                    c["total_spent"],
+                ]
+            )
+        filename = f"lizto_clientes_unicos_{d_from}_{d_to}.csv"
+
+    buf.seek(0)
+    return StreamingResponse(
+        iter([buf.getvalue()]),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )

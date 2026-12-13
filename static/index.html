@@ -1,0 +1,954 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lizto · Clientes por Especialista</title>
+  <style>
+    :root {
+      --bg: #f5f7fb;
+      --surface: #ffffff;
+      --surface-2: #f8fafc;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --muted: #64748b;
+      --primary: #4f46e5;
+      --primary-hover: #4338ca;
+      --primary-soft: #eef2ff;
+      --green: #16a34a;
+      --green-soft: #f0fdf4;
+      --danger: #dc2626;
+      --danger-soft: #fef2f2;
+      --radius: 12px;
+      --shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+
+    .container {
+      max-width: 1280px;
+      margin: 0 auto;
+      padding: 24px 20px 48px;
+    }
+
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .brand-icon {
+      width: 40px;
+      height: 40px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, #4f46e5, #7c3aed);
+      color: #fff;
+      display: grid;
+      place-items: center;
+      font-weight: 700;
+      font-size: 18px;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+
+    .subtitle {
+      margin: 2px 0 0;
+      font-size: 13px;
+      color: var(--muted);
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: var(--primary-soft);
+      color: var(--primary);
+      font-size: 13px;
+      font-weight: 600;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      padding: 18px;
+      margin-bottom: 18px;
+    }
+
+    .filters-grid {
+      display: grid;
+      grid-template-columns: 1.5fr 1fr 1fr auto;
+      gap: 12px;
+      align-items: end;
+    }
+
+    @media (max-width: 900px) {
+      .filters-grid { grid-template-columns: 1fr 1fr; }
+    }
+    @media (max-width: 560px) {
+      .filters-grid { grid-template-columns: 1fr; }
+    }
+
+    .field label {
+      display: block;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      margin-bottom: 6px;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+
+    select, input[type="date"], input[type="text"], input[type="search"] {
+      width: 100%;
+      height: 40px;
+      padding: 0 12px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: #fff;
+      color: var(--text);
+      font-size: 14px;
+      outline: none;
+      transition: border-color 0.15s, box-shadow 0.15s;
+    }
+
+    select:focus, input:focus {
+      border-color: var(--primary);
+      box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.12);
+    }
+
+    .btn {
+      height: 40px;
+      padding: 0 18px;
+      border: none;
+      border-radius: 8px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      transition: background 0.15s, opacity 0.15s;
+      white-space: nowrap;
+    }
+
+    .btn-primary {
+      background: var(--primary);
+      color: #fff;
+    }
+    .btn-primary:hover { background: var(--primary-hover); }
+    .btn-primary:disabled { opacity: 0.6; cursor: not-allowed; }
+
+    .btn-outline {
+      background: #fff;
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .btn-outline:hover { background: var(--surface-2); }
+
+    .presets {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 12px;
+      align-items: center;
+    }
+    .presets span {
+      font-size: 12px;
+      color: var(--muted);
+      margin-right: 4px;
+    }
+    .chip {
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .chip:hover {
+      border-color: var(--primary);
+      color: var(--primary);
+      background: var(--primary-soft);
+    }
+
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    @media (max-width: 768px) {
+      .stats-grid { grid-template-columns: repeat(2, 1fr); }
+    }
+    .stat {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 16px;
+      box-shadow: var(--shadow);
+    }
+    .stat-label {
+      font-size: 12px;
+      color: var(--muted);
+      font-weight: 600;
+    }
+    .stat-value {
+      font-size: 24px;
+      font-weight: 700;
+      margin-top: 4px;
+      letter-spacing: -0.02em;
+    }
+
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+
+    .segmented {
+      display: inline-flex;
+      padding: 3px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+    }
+    .segmented button {
+      border: none;
+      background: transparent;
+      padding: 6px 14px;
+      border-radius: 7px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .segmented button.active {
+      background: #fff;
+      color: var(--text);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+    }
+
+    .toolbar-right {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      flex: 1;
+      justify-content: flex-end;
+    }
+    .search-box { max-width: 280px; }
+
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13.5px;
+    }
+
+    thead th {
+      background: var(--surface-2);
+      color: var(--muted);
+      font-weight: 600;
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      padding: 10px 12px;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+      cursor: pointer;
+      user-select: none;
+    }
+    thead th:hover { color: var(--text); }
+
+    tbody td {
+      padding: 11px 12px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+
+    tbody tr:last-child td { border-bottom: none; }
+    tbody tr.data-row:hover { background: #fafbff; }
+    tbody tr.data-row { cursor: pointer; }
+
+    .sub {
+      display: block;
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+
+    .tag {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 6px;
+      background: var(--bg);
+      color: #334155;
+      font-size: 12px;
+      margin: 2px 4px 2px 0;
+    }
+
+    .wa-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      color: var(--green);
+      background: var(--green-soft);
+      text-decoration: none;
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      margin-top: 3px;
+    }
+    .wa-link:hover { text-decoration: underline; }
+
+    .expand-row td {
+      background: #f8fafc;
+      padding: 12px 18px;
+    }
+    .mini-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12.5px;
+      background: #fff;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+    }
+    .mini-table th, .mini-table td {
+      padding: 7px 10px;
+      border-bottom: 1px solid var(--border);
+      text-align: left;
+    }
+    .mini-table tr:last-child td { border-bottom: none; }
+
+    .alert {
+      padding: 12px 14px;
+      border-radius: 8px;
+      font-size: 13.5px;
+      margin-bottom: 16px;
+      display: none;
+    }
+    .alert-error {
+      background: var(--danger-soft);
+      color: var(--danger);
+      border: 1px solid #fecaca;
+    }
+    .alert-info {
+      background: var(--primary-soft);
+      color: var(--primary);
+      border: 1px solid #c7d2fe;
+    }
+
+    .empty {
+      text-align: center;
+      padding: 42px 16px;
+      color: var(--muted);
+      font-size: 14px;
+    }
+
+    .num { text-align: right; white-space: nowrap; }
+    .nowrap { white-space: nowrap; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="brand">
+        <div class="brand-icon">L</div>
+        <div>
+          <h1>Clientes por Especialista</h1>
+          <p class="subtitle">Consulta agrupada desde Lizto · clientes únicos y visitas</p>
+        </div>
+      </div>
+      <div class="badge" id="locationBadge">Cargando sede...</div>
+    </header>
+
+    <div id="errorBox" class="alert alert-error"></div>
+    <div id="infoBox" class="alert alert-info"></div>
+
+    <section class="card">
+      <form id="queryForm" class="filters-grid">
+        <div class="field" id="locationField" style="display:none;">
+          <label for="locationSelect">Sede</label>
+          <select id="locationSelect"></select>
+        </div>
+        <div class="field">
+          <label for="staffSelect">Especialista</label>
+          <select id="staffSelect">
+            <option value="">Todos los especialistas</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="dateFrom">Desde</label>
+          <input type="date" id="dateFrom" required />
+        </div>
+        <div class="field">
+          <label for="dateTo">Hasta</label>
+          <input type="date" id="dateTo" required />
+        </div>
+        <div>
+          <button type="submit" class="btn btn-primary" id="searchBtn">Consultar</button>
+        </div>
+      </form>
+      <div class="presets">
+        <span>Rango rápido:</span>
+        <button type="button" class="chip" data-days="0">Hoy</button>
+        <button type="button" class="chip" data-days="7">Últimos 7 días</button>
+        <button type="button" class="chip" data-days="30">Últimos 30 días</button>
+        <button type="button" class="chip" data-days="90">Últimos 90 días</button>
+        <button type="button" class="chip" data-preset="month">Este mes</button>
+      </div>
+    </section>
+
+    <section class="stats-grid" id="statsGrid" style="display:none;">
+      <div class="stat">
+        <div class="stat-label">Clientes únicos</div>
+        <div class="stat-value" id="statUnique">0</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Total visitas</div>
+        <div class="stat-value" id="statVisits">0</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Servicios / productos</div>
+        <div class="stat-value" id="statItems">0</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Total facturado</div>
+        <div class="stat-value" id="statAmount">$0</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="toolbar">
+        <div class="segmented" role="tablist">
+          <button type="button" class="active" data-mode="grouped">Clientes únicos</button>
+          <button type="button" data-mode="detail">Detalle por servicio</button>
+        </div>
+        <div class="toolbar-right">
+          <select id="localStaffFilter" style="width:auto; min-width:170px; display:none;">
+            <option value="">Filtrar especialista...</option>
+          </select>
+          <input
+            type="search"
+            id="localSearch"
+            class="search-box"
+            placeholder="Filtrar nombre, celular, cédula, servicio..."
+          />
+          <select id="sortSelect" style="width:auto; min-width:170px;">
+            <option value="last_visit_desc">Más recientes primero</option>
+            <option value="last_visit_asc">Más antiguos primero</option>
+            <option value="name_asc">Nombre (A–Z)</option>
+            <option value="visits_desc">Más visitas</option>
+            <option value="total_desc">Mayor facturación</option>
+          </select>
+          <button type="button" class="btn btn-outline" id="exportBtn" disabled>Exportar CSV</button>
+        </div>
+      </div>
+
+      <div id="tableContainer">
+        <div class="empty">Selecciona un especialista y una fecha para consultar los clientes atendidos.</div>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    const state = {
+      config: null,
+      locationId: null,
+      mode: "grouped",
+      data: null,
+      expandedIds: new Set(),
+      lastQuery: null,
+    };
+
+    const $ = (id) => document.getElementById(id);
+
+    function showError(msg) {
+      const box = $("errorBox");
+      if (!msg) { box.style.display = "none"; box.textContent = ""; return; }
+      box.textContent = msg;
+      box.style.display = "block";
+    }
+
+    function showInfo(msg) {
+      const box = $("infoBox");
+      if (!msg) { box.style.display = "none"; box.textContent = ""; return; }
+      box.textContent = msg;
+      box.style.display = "block";
+    }
+
+    function fmtMoney(val) {
+      return new Intl.NumberFormat("es-CO", {
+        style: "currency",
+        currency: "COP",
+        maximumFractionDigits: 0,
+      }).format(val || 0);
+    }
+
+    function fmtDate(dt) {
+      if (!dt) return "—";
+      const [datePart, timePart] = dt.split(" ");
+      const [y, m, d] = datePart.split("-");
+      if (!y || !m || !d) return dt;
+      return timePart ? `${d}/${m}/${y} ${timePart.slice(0, 5)}` : `${d}/${m}/${y}`;
+    }
+
+    function esc(str) {
+      return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function isoDaysAgo(days) {
+      const d = new Date();
+      d.setDate(d.getDate() - days);
+      const y = d.getFullYear();
+      const m = String(d.getMonth() + 1).padStart(2, "0");
+      const day = String(d.getDate()).padStart(2, "0");
+      return `${y}-${m}-${day}`;
+    }
+
+    async function loadConfig() {
+      const res = await fetch("/api/config");
+      if (!res.ok) throw new Error("No se pudo cargar la configuración inicial.");
+      const cfg = await res.json();
+      state.config = cfg;
+      state.locationId = cfg.default_location_id;
+
+      const loc = cfg.locations.find((l) => l.id === cfg.default_location_id) || cfg.locations[0];
+      $("locationBadge").textContent = loc ? loc.name : `Sede ${state.locationId}`;
+
+      if (cfg.locations.length > 1) {
+        $("locationField").style.display = "block";
+        const sel = $("locationSelect");
+        sel.innerHTML = cfg.locations
+          .map((l) => `<option value="${l.id}">${esc(l.name)}</option>`)
+          .join("");
+        sel.value = String(state.locationId);
+        $("queryForm").style.gridTemplateColumns = "1fr 1.4fr 0.9fr 0.9fr auto";
+      }
+
+      $("dateTo").value = cfg.today;
+      $("dateFrom").value = isoDaysAgo(7);
+    }
+
+    async function loadStaff(locationId) {
+      const sel = $("staffSelect");
+      sel.disabled = true;
+      sel.innerHTML = `<option value="">Cargando especialistas...</option>`;
+      try {
+        const res = await fetch(`/api/staff?location_id=${encodeURIComponent(locationId)}`);
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Error cargando especialistas.");
+        const opts = [`<option value="">Todos los especialistas (${data.count})</option>`];
+        for (const s of data.items) {
+          opts.push(`<option value="${s.id}">${esc(s.full_name)}</option>`);
+        }
+        sel.innerHTML = opts.join("");
+      } catch (err) {
+        sel.innerHTML = `<option value="">Todos los especialistas (usar filtro local)</option>`;
+        showInfo(`${err.message} Igual puedes hacer clic en "Consultar" para traer todos los registros y filtrar por especialista en la tabla.`);
+      } finally {
+        sel.disabled = false;
+      }
+    }
+
+    async function runQuery(refresh = false) {
+      showError("");
+      showInfo("");
+      const btn = $("searchBtn");
+      const staffId = $("staffSelect").value;
+      const dateFrom = $("dateFrom").value;
+      const dateTo = $("dateTo").value;
+
+      if (!dateFrom || !dateTo) {
+        showError("Selecciona las fechas Desde y Hasta.");
+        return;
+      }
+
+      btn.disabled = true;
+      btn.textContent = "Consultando...";
+      $("tableContainer").innerHTML = `<div class="empty">Consultando Lizto...</div>`;
+
+      const params = new URLSearchParams({
+        from: dateFrom,
+        to: dateTo,
+        location_id: String(state.locationId),
+      });
+      if (staffId) params.set("staff_id", staffId);
+      if (refresh) params.set("refresh", "true");
+
+      try {
+        const res = await fetch(`/api/clients?${params.toString()}`);
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Error al consultar el reporte.");
+
+        state.data = data;
+        state.lastQuery = { staffId, dateFrom, dateTo, locationId: state.locationId };
+        state.expandedIds.clear();
+
+        $("statsGrid").style.display = "grid";
+        $("statUnique").textContent = data.summary.unique_customers;
+        $("statVisits").textContent = data.summary.total_visits;
+        $("statItems").textContent = data.summary.total_items;
+        $("statAmount").textContent = fmtMoney(data.summary.total_amount);
+        $("exportBtn").disabled = data.summary.raw_rows === 0;
+
+        if (data.summary.truncated) {
+          showInfo("El rango consultado es muy amplio y se alcanzó el límite de páginas. Reduce el rango de fechas para ver el 100% de registros.");
+        } else if (data.cached) {
+          showInfo("Mostrando resultado guardado en caché (3 min) para cuidar el límite de peticiones de Lizto.");
+        }
+
+        populateLocalStaffFilter();
+        renderTable();
+      } catch (err) {
+        $("tableContainer").innerHTML = `<div class="empty">No se pudieron cargar los datos.</div>`;
+        showError(err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Consultar";
+      }
+    }
+
+    function populateLocalStaffFilter() {
+      const sel = $("localStaffFilter");
+      if (!state.data || !state.data.details.length) {
+        sel.style.display = "none";
+        return;
+      }
+      const names = Array.from(new Set(state.data.details.map((r) => r.staff_name).filter(Boolean)))
+        .sort((a, b) => a.localeCompare(b, "es"));
+      if (names.length <= 1) {
+        sel.style.display = "none";
+        sel.value = "";
+        return;
+      }
+      sel.innerHTML = [`<option value="">Todos (${names.length} especialistas)</option>`]
+        .concat(names.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`))
+        .join("");
+      sel.style.display = "block";
+    }
+
+    function getFilteredCustomers() {
+      if (!state.data) return [];
+      const q = $("localSearch").value.trim().toLowerCase();
+      const staffFilter = $("localStaffFilter").value;
+      let list = state.data.customers.slice();
+      if (staffFilter) {
+        list = list.filter((c) => (c.specialists || []).includes(staffFilter));
+      }
+      if (q) {
+        list = list.filter((c) => {
+          const hay = [
+            c.customer_name,
+            c.customer_identification,
+            c.cellphone,
+            c.phone,
+            c.city,
+            c.services_summary,
+            ...(c.specialists || []),
+          ].join(" ").toLowerCase();
+          return hay.includes(q);
+        });
+      }
+
+      const sort = $("sortSelect").value;
+      list.sort((a, b) => {
+        if (sort === "last_visit_asc") return (a.last_visit || "").localeCompare(b.last_visit || "");
+        if (sort === "name_asc") return (a.customer_name || "").localeCompare(b.customer_name || "", "es");
+        if (sort === "visits_desc") return (b.visit_count - a.visit_count) || (b.last_visit || "").localeCompare(a.last_visit || "");
+        if (sort === "total_desc") return b.total_spent - a.total_spent;
+        return (b.last_visit || "").localeCompare(a.last_visit || "");
+      });
+      return list;
+    }
+
+    function getFilteredDetails() {
+      if (!state.data) return [];
+      const q = $("localSearch").value.trim().toLowerCase();
+      const staffFilter = $("localStaffFilter").value;
+      let list = state.data.details.slice();
+      if (staffFilter) {
+        list = list.filter((r) => r.staff_name === staffFilter);
+      }
+      if (q) {
+        list = list.filter((r) => {
+          const hay = [
+            r.customer_name,
+            r.customer_identification,
+            r.cellphone,
+            r.staff_name,
+            r.item_name,
+            r.category_name,
+            r.document,
+          ].join(" ").toLowerCase();
+          return hay.includes(q);
+        });
+      }
+      return list;
+    }
+
+    function renderTable() {
+      const container = $("tableContainer");
+      if (!state.data) return;
+
+      if (state.mode === "grouped") {
+        const rows = getFilteredCustomers();
+        if (!rows.length) {
+          container.innerHTML = `<div class="empty">No se encontraron clientes para los filtros seleccionados.</div>`;
+          return;
+        }
+        const bodyHtml = rows.map((c) => {
+          const rowKey = String(c.customer_id ?? c.customer_name);
+          const expanded = state.expandedIds.has(rowKey);
+          const tags = (c.services || [])
+            .map((s) => `<span class="tag">${esc(s.name)}${s.count > 1 ? ` ×${s.count}` : ""}</span>`)
+            .join("");
+          const wa = c.whatsapp_url
+            ? `<a class="wa-link" href="${esc(c.whatsapp_url)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">WhatsApp</a>`
+            : "";
+
+          let html = `
+            <tr class="data-row" data-key="${esc(rowKey)}">
+              <td>
+                <strong>${esc(c.customer_name)}</strong>
+                ${c.customer_identification ? `<span class="sub">ID: ${esc(c.customer_identification)}</span>` : ""}
+              </td>
+              <td class="nowrap">
+                ${c.cellphone ? `<span>${esc(c.cellphone)}</span>` : `<span class="sub">Sin celular</span>`}
+                ${wa ? `<div>${wa}</div>` : ""}
+              </td>
+              <td class="nowrap">${fmtDate(c.last_visit)}</td>
+              <td class="nowrap">${fmtDate(c.first_visit)}</td>
+              <td class="num"><strong>${c.visit_count}</strong></td>
+              <td>${tags || "—"}</td>
+              <td class="num">${fmtMoney(c.total_spent)}</td>
+            </tr>
+          `;
+
+          if (expanded) {
+            const visitRows = c.visits.map((v) => `
+              <tr>
+                <td class="nowrap">${fmtDate(v.transaction_date)}</td>
+                <td>${esc(v.item_name)}</td>
+                <td>${esc(v.category_name || "—")}</td>
+                <td>${esc(v.staff_name)}</td>
+                <td class="num">${v.quantity_sale}</td>
+                <td class="nowrap">${esc(v.document || "—")}</td>
+              </tr>
+            `).join("");
+            html += `
+              <tr class="expand-row">
+                <td colspan="7">
+                  <div style="font-size:12px;color:#475569;margin-bottom:8px;font-weight:600;">
+                    Historial en el rango seleccionado (${c.visits.length} registro${c.visits.length === 1 ? "" : "s"})
+                  </div>
+                  <table class="mini-table">
+                    <thead>
+                      <tr>
+                        <th>Fecha</th>
+                        <th>Servicio / Producto</th>
+                        <th>Categoría</th>
+                        <th>Especialista</th>
+                        <th class="num">Cant.</th>
+                        <th>Documento</th>
+                      </tr>
+                    </thead>
+                    <tbody>${visitRows}</tbody>
+                  </table>
+                </td>
+              </tr>
+            `;
+          }
+          return html;
+        }).join("");
+
+        container.innerHTML = `
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Cliente</th>
+                  <th>Contacto</th>
+                  <th>Última visita</th>
+                  <th>Primera visita</th>
+                  <th class="num">Visitas</th>
+                  <th>Servicios / Productos</th>
+                  <th class="num">Total</th>
+                </tr>
+              </thead>
+              <tbody>${bodyHtml}</tbody>
+            </table>
+          </div>
+          <div style="margin-top:8px;font-size:12px;color:#64748b;">
+            Mostrando ${rows.length} cliente${rows.length === 1 ? "" : "s"} único${rows.length === 1 ? "" : "s"}. Haz clic en una fila para ver el detalle de sus visitas.
+          </div>
+        `;
+
+        container.querySelectorAll("tr.data-row").forEach((tr) => {
+          tr.addEventListener("click", () => {
+            const key = tr.dataset.key;
+            if (state.expandedIds.has(key)) state.expandedIds.delete(key);
+            else state.expandedIds.add(key);
+            populateLocalStaffFilter();
+        renderTable();
+          });
+        });
+      } else {
+        const rows = getFilteredDetails();
+        if (!rows.length) {
+          container.innerHTML = `<div class="empty">No se encontraron registros para los filtros seleccionados.</div>`;
+          return;
+        }
+        const bodyHtml = rows.map((r) => `
+          <tr>
+            <td class="nowrap">${fmtDate(r.transaction_date)}</td>
+            <td>
+              <strong>${esc(r.customer_name)}</strong>
+              ${r.customer_identification ? `<span class="sub">ID: ${esc(r.customer_identification)}</span>` : ""}
+            </td>
+            <td class="nowrap">${esc(r.cellphone || "—")}</td>
+            <td>${esc(r.staff_name)}</td>
+            <td>
+              ${esc(r.item_name)}
+              ${r.category_name ? `<span class="sub">${esc(r.category_name)}</span>` : ""}
+            </td>
+            <td class="num">${r.quantity_sale}</td>
+            <td class="nowrap">${esc(r.document || "—")}</td>
+          </tr>
+        `).join("");
+
+        container.innerHTML = `
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Fecha</th>
+                  <th>Cliente</th>
+                  <th>Celular</th>
+                  <th>Especialista</th>
+                  <th>Servicio / Producto</th>
+                  <th class="num">Cant.</th>
+                  <th>Documento</th>
+                </tr>
+              </thead>
+              <tbody>${bodyHtml}</tbody>
+            </table>
+          </div>
+          <div style="margin-top:8px;font-size:12px;color:#64748b;">
+            Mostrando ${rows.length} fila${rows.length === 1 ? "" : "s"} de detalle.
+          </div>
+        `;
+      }
+    }
+
+    $("queryForm").addEventListener("submit", (e) => {
+      e.preventDefault();
+      runQuery(false);
+    });
+
+    $("locationSelect").addEventListener("change", (e) => {
+      state.locationId = Number(e.target.value);
+      const loc = state.config.locations.find((l) => l.id === state.locationId);
+      $("locationBadge").textContent = loc ? loc.name : `Sede ${state.locationId}`;
+      loadStaff(state.locationId);
+    });
+
+    document.querySelectorAll(".chip").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const today = state.config ? state.config.today : isoDaysAgo(0);
+        if (btn.dataset.preset === "month") {
+          const d = new Date();
+          const y = d.getFullYear();
+          const m = String(d.getMonth() + 1).padStart(2, "0");
+          $("dateFrom").value = `${y}-${m}-01`;
+          $("dateTo").value = today;
+        } else {
+          const days = Number(btn.dataset.days);
+          $("dateFrom").value = isoDaysAgo(days);
+          $("dateTo").value = today;
+        }
+      });
+    });
+
+    document.querySelectorAll(".segmented button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".segmented button").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        state.mode = btn.dataset.mode;
+        $("sortSelect").style.display = state.mode === "grouped" ? "block" : "none";
+        populateLocalStaffFilter();
+        renderTable();
+      });
+    });
+
+    $("localStaffFilter").addEventListener("change", renderTable);
+    $("localSearch").addEventListener("input", renderTable);
+    $("sortSelect").addEventListener("change", renderTable);
+
+    $("exportBtn").addEventListener("click", () => {
+      if (!state.lastQuery) return;
+      const params = new URLSearchParams({
+        from: state.lastQuery.dateFrom,
+        to: state.lastQuery.dateTo,
+        location_id: String(state.lastQuery.locationId),
+        mode: state.mode,
+      });
+      if (state.lastQuery.staffId) params.set("staff_id", state.lastQuery.staffId);
+      window.location.href = `/api/clients/export?${params.toString()}`;
+    });
+
+    (async () => {
+      try {
+        await loadConfig();
+        await loadStaff(state.locationId);
+      } catch (err) {
+        showError(err.message);
+      }
+    })();
+  </script>
+</body>
+</html>
