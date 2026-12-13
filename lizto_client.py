@@ -155,6 +155,7 @@ class LiztoClient:
         self._csrf_token: str | None = None
         self._user_uuid: str | None = None
         self._active_location_id: int | None = None
+        self._allowed_locations: list[LocationConfig] = []
         self._logged_in = False
         self._last_login_at: float = 0.0
         self._cooldown_until: dict[str, float] = {}
@@ -232,9 +233,6 @@ class LiztoClient:
             self._logged_in = True
             self._last_login_at = time.time()
 
-            # Ensure an active location is selected on the session.
-            self.set_location(loc_id)
-
             # Fallback: fetch the report shell HTML if user_uuid wasn't present on redirect page.
             if not self._user_uuid:
                 resp_shell = self._session.get(
@@ -250,7 +248,27 @@ class LiztoClient:
                     if shell_meta.get("user_uuid"):
                         self._user_uuid = shell_meta["user_uuid"]
 
-            self._sync_session_metadata(loc_id, reg_id)
+            # Discover user's allowed locations from Lizto metadata + locations API
+            meta = self._sync_session_metadata(loc_id, reg_id)
+            self._allowed_locations = self._discover_allowed_locations(meta)
+
+            allowed_ids = {l.id for l in self._allowed_locations}
+            if location_id is not None and location_id in allowed_ids:
+                chosen = next(l for l in self._allowed_locations if l.id == location_id)
+            elif self._allowed_locations:
+                if loc_id in allowed_ids:
+                    chosen = next(l for l in self._allowed_locations if l.id == loc_id)
+                else:
+                    chosen = self._allowed_locations[0]
+            else:
+                chosen = LocationConfig(id=loc_id, register_id=reg_id, name=f"Sede {loc_id}")
+
+            self.default_location_id = chosen.id
+            self.default_register_id = chosen.register_id
+
+            # Ensure an active, authorized location is selected on the session.
+            self.set_location(chosen.id)
+            self._sync_session_metadata(chosen.id, chosen.register_id)
 
     def set_location(self, location_id: int) -> None:
         with self._lock:
@@ -280,6 +298,74 @@ class LiztoClient:
             resp.raise_for_status()
             self._active_location_id = location_id
 
+    def _discover_allowed_locations(self, meta: dict[str, Any]) -> list[LocationConfig]:
+        """Return only the active locations the logged-in user has access to in Lizto."""
+        user = (meta.get("user") or {}) if isinstance(meta, dict) else {}
+        allowed_raw = user.get("allowed_locations_ids")
+        allowed_ids: set[int] = set()
+        if isinstance(allowed_raw, list):
+            for x in allowed_raw:
+                try:
+                    allowed_ids.add(int(x))
+                except (TypeError, ValueError):
+                    pass
+
+        discovered: list[LocationConfig] = []
+        try:
+            resp = self._session.get(
+                f"{self.base_url}/api/v1/locations",
+                params={"query": json.dumps({"_limit": 200, "_with": ["registers"]}, separators=(",", ":"))},
+                headers=self._api_headers(),
+                timeout=self.timeout,
+            )
+            if resp.status_code == 200:
+                payload = resp.json()
+                items = (((payload.get("data") or {}).get("result") or {}).get("items")) or []
+                for it in items:
+                    if not isinstance(it, dict):
+                        continue
+                    try:
+                        lid = int(it.get("id"))
+                    except (TypeError, ValueError):
+                        continue
+                    if not it.get("active", True):
+                        continue
+                    if allowed_ids and lid not in allowed_ids:
+                        continue
+                    regs = it.get("registers") or []
+                    reg_id = lid
+                    if isinstance(regs, list) and regs:
+                        main_reg = next(
+                            (r for r in regs if isinstance(r, dict) and r.get("is_main") and r.get("active", True)),
+                            None,
+                        )
+                        first_reg = next(
+                            (r for r in regs if isinstance(r, dict) and r.get("active", True)),
+                            regs[0] if isinstance(regs[0], dict) else None,
+                        )
+                        picked = main_reg or first_reg
+                        if picked and picked.get("id") is not None:
+                            reg_id = int(picked["id"])
+                    name = str(it.get("name") or f"Sede {lid}").strip()
+                    discovered.append(LocationConfig(id=lid, register_id=reg_id, name=name))
+        except Exception:
+            pass
+
+        # Fallback to active location from metadata if /api/v1/locations failed
+        if not discovered and isinstance(meta, dict):
+            loc_obj = meta.get("location") or {}
+            reg_obj = meta.get("register") or {}
+            if isinstance(loc_obj, dict) and loc_obj.get("id") is not None:
+                lid = int(loc_obj["id"])
+                rid = int(reg_obj["id"]) if isinstance(reg_obj, dict) and reg_obj.get("id") is not None else lid
+                name = str(loc_obj.get("name") or f"Sede {lid}").strip()
+                discovered.append(LocationConfig(id=lid, register_id=rid, name=name))
+
+        return discovered
+
+    def get_allowed_locations(self) -> list[LocationConfig]:
+        return list(self._allowed_locations)
+
     def _sync_session_metadata(self, location_id: int, register_id: int) -> dict[str, Any]:
         url = f"{self.base_url}/api/v1/lastUpdatedAt"
         resp = self._session.get(
@@ -293,11 +379,13 @@ class LiztoClient:
         )
         if resp.status_code == 200:
             data = resp.json()
-            result = (data.get("data") or {}).get("result") or data.get("data") or {}
-            user = result.get("user") or {}
-            if user.get("uuid"):
-                self._user_uuid = str(user["uuid"])
-            return result
+            outer = data.get("data") or {}
+            result = outer.get("result") or outer.get("data") or outer
+            if isinstance(result, dict):
+                user = result.get("user") or {}
+                if isinstance(user, dict) and user.get("uuid"):
+                    self._user_uuid = str(user["uuid"])
+                return result
         return {}
 
     def _ensure_session(self, location_id: int | None = None, register_id: int | None = None) -> None:

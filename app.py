@@ -141,7 +141,26 @@ def _save_staff_to_disk(location_id: int, items: list[dict[str, Any]]) -> None:
         pass
 
 
-def _resolve_location(location_id: int | None) -> LocationConfig:
+def _resolve_location(
+    location_id: int | None,
+    lizto_client: LiztoClient | None = None,
+) -> LocationConfig:
+    if lizto_client is not None:
+        allowed = lizto_client.get_allowed_locations()
+        if allowed:
+            if location_id is None:
+                return next(
+                    (l for l in allowed if l.id == lizto_client.default_location_id),
+                    allowed[0],
+                )
+            found = next((l for l in allowed if l.id == location_id), None)
+            if not found:
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Tu usuario de Lizto no tiene acceso a la sede {location_id}.",
+                )
+            return found
+
     if location_id is None:
         return DEFAULT_LOCATION
     loc = LOCATIONS_BY_ID.get(location_id)
@@ -150,7 +169,23 @@ def _resolve_location(location_id: int | None) -> LocationConfig:
     return loc
 
 
-def _locations_payload() -> dict[str, Any]:
+def _locations_payload(lizto_client: LiztoClient | None = None) -> dict[str, Any]:
+    if lizto_client is not None:
+        allowed = lizto_client.get_allowed_locations()
+        if allowed:
+            default_id = (
+                lizto_client.default_location_id
+                if any(l.id == lizto_client.default_location_id for l in allowed)
+                else allowed[0].id
+            )
+            return {
+                "default_location_id": default_id,
+                "locations": [
+                    {"id": loc.id, "register_id": loc.register_id, "name": loc.name}
+                    for loc in allowed
+                ],
+                "today": date.today().isoformat(),
+            }
     return {
         "default_location_id": DEFAULT_LOCATION.id,
         "locations": [
@@ -257,17 +292,16 @@ def auth_login(
     if not email or not password:
         raise HTTPException(status_code=400, detail="Debes ingresar correo y contraseña de Lizto.")
 
-    loc = _resolve_location(payload.location_id)
     user_client = LiztoClient(
         tenant_slug=payload.tenant_slug or os.getenv("LIZTO_TENANT_SLUG", "large_sas"),
         email=email,
         password=password,
-        default_location_id=loc.id,
-        default_register_id=loc.register_id,
+        default_location_id=payload.location_id if payload.location_id is not None else DEFAULT_LOCATION.id,
+        default_register_id=payload.location_id if payload.location_id is not None else DEFAULT_LOCATION.register_id,
     )
 
     try:
-        user_client.login(location_id=loc.id, register_id=loc.register_id)
+        user_client.login(location_id=payload.location_id)
     except LiztoAuthError as exc:
         raise HTTPException(status_code=401, detail=str(exc)) from exc
     except LiztoError as exc:
@@ -292,7 +326,7 @@ def auth_login(
         "email": email,
         "user_uuid": user_client._user_uuid,
         "tenant_slug": user_client.tenant_slug,
-        **_locations_payload(),
+        **_locations_payload(user_client),
     }
 
 
@@ -326,15 +360,19 @@ def auth_me(
             "email": entry["email"],
             "user_uuid": entry["user_uuid"],
             "tenant_slug": entry["tenant_slug"],
-            **_locations_payload(),
+            **_locations_payload(entry["client"]),
         }
 
 
 @app.get("/api/config")
 def get_config(
     x_internal_key: str | None = Header(default=None, alias="X-Internal-Key"),
+    x_lizto_session: str | None = Header(default=None, alias="X-Lizto-Session"),
 ) -> dict[str, Any]:
     _verify_internal_key(x_internal_key)
+    if x_lizto_session:
+        lizto_client, _ = _resolve_session(x_lizto_session)
+        return _locations_payload(lizto_client)
     return _locations_payload()
 
 
@@ -347,7 +385,7 @@ def get_staff(
 ) -> dict[str, Any]:
     _verify_internal_key(x_internal_key)
     lizto_client, _ = _resolve_session(x_lizto_session)
-    loc = _resolve_location(location_id)
+    loc = _resolve_location(location_id, lizto_client)
     now = time.time()
 
     if not refresh:
@@ -387,7 +425,7 @@ def get_clients(
 ) -> dict[str, Any]:
     _verify_internal_key(x_internal_key)
     lizto_client, cache_scope = _resolve_session(x_lizto_session)
-    loc = _resolve_location(location_id)
+    loc = _resolve_location(location_id, lizto_client)
     d_from = _validate_iso_date(date_from, "from")
     d_to = _validate_iso_date(date_to or date.today().isoformat(), "to")
     if d_from > d_to:
@@ -417,7 +455,7 @@ def export_clients(
 ) -> StreamingResponse:
     _verify_internal_key(x_internal_key)
     lizto_client, cache_scope = _resolve_session(x_lizto_session)
-    loc = _resolve_location(location_id)
+    loc = _resolve_location(location_id, lizto_client)
     d_from = _validate_iso_date(date_from, "from")
     d_to = _validate_iso_date(date_to or date.today().isoformat(), "to")
     if d_from > d_to:
