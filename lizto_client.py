@@ -7,7 +7,7 @@ import threading
 import time
 from collections import Counter
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 from urllib.parse import unquote
 
@@ -154,6 +154,7 @@ class LiztoClient:
         self._lock = threading.RLock()
         self._csrf_token: str | None = None
         self._user_uuid: str | None = None
+        self._user_id: int | None = None
         self._active_location_id: int | None = None
         self._allowed_locations: list[LocationConfig] = []
         self._logged_in = False
@@ -385,6 +386,11 @@ class LiztoClient:
                 user = result.get("user") or {}
                 if isinstance(user, dict) and user.get("uuid"):
                     self._user_uuid = str(user["uuid"])
+                if isinstance(user, dict) and user.get("id") is not None:
+                    try:
+                        self._user_id = int(user["id"])
+                    except (TypeError, ValueError):
+                        pass
                 return result
         return {}
 
@@ -478,6 +484,523 @@ class LiztoClient:
             return payload
 
         raise LiztoError("No se pudo completar la petición a Lizto.")
+
+    def _api_post(
+        self,
+        path: str,
+        json_body: dict[str, Any] | None = None,
+        location_id: int | None = None,
+        register_id: int | None = None,
+    ) -> dict[str, Any]:
+        loc_id = location_id if location_id is not None else self.default_location_id
+        reg_id = register_id if register_id is not None else self.default_register_id
+        self._ensure_session(location_id=loc_id, register_id=reg_id)
+
+        url = f"{self.base_url}{path}"
+        for attempt in range(2):
+            with self._lock:
+                resp = self._session.post(
+                    url,
+                    json=json_body or {},
+                    headers={**self._api_headers(), "Content-Type": "application/json"},
+                    timeout=self.timeout,
+                    allow_redirects=False,
+                )
+
+            if resp.status_code in (401, 419, 302) and attempt == 0:
+                self.login(location_id=loc_id, register_id=reg_id)
+                continue
+
+            if resp.status_code in (401, 419):
+                raise LiztoAuthError("La sesión de Lizto expiró y no se pudo renovar.")
+            if resp.status_code in (400, 422):
+                try:
+                    err_json = resp.json()
+                except Exception:
+                    err_json = {}
+                errors = err_json.get("errors")
+                err_msg = err_json.get("message") or f"Solicitud rechazada ({resp.status_code})."
+                if isinstance(errors, dict) and errors:
+                    parts = []
+                    for field, msgs in errors.items():
+                        txt = ", ".join(str(m) for m in msgs) if isinstance(msgs, list) else str(msgs)
+                        parts.append(f"{field}: {txt}")
+                    err_msg = f"{err_msg} ({'; '.join(parts)})"
+                raise LiztoError(err_msg)
+
+            resp.raise_for_status()
+            payload = resp.json()
+            if isinstance(payload, dict) and payload.get("ok") is False:
+                raise LiztoError(payload.get("message") or "Error devuelto por la API de Lizto.")
+            return payload
+
+        raise LiztoError("No se pudo completar la petición POST a Lizto.")
+
+    def search_customers(
+        self,
+        search: str,
+        location_id: int | None = None,
+        register_id: int | None = None,
+        limit: int = 15,
+    ) -> list[dict[str, Any]]:
+        q = (search or "").strip()
+        if not q:
+            return []
+        query_obj = {
+            "_wap": ["total_balance_vouchers", "total_balance"],
+            "_with": [],
+            "_c": {
+                "active": [],
+                "findCustomerManyParameters": [q],
+            },
+            "_limit": limit,
+        }
+        payload = self._api_get(
+            "/api/v1/customers/list/select",
+            params={"query": json.dumps(query_obj, separators=(",", ":"))},
+            location_id=location_id,
+            register_id=register_id,
+        )
+        items = (((payload.get("data") or {}).get("result") or {}).get("items")) or []
+        results: list[dict[str, Any]] = []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            full_name = (
+                it.get("full_name")
+                or f"{it.get('first_name') or ''} {it.get('last_name') or ''}".strip()
+            )
+            results.append(
+                {
+                    "id": it.get("id"),
+                    "uuid": it.get("uuid"),
+                    "first_name": it.get("first_name") or "",
+                    "last_name": it.get("last_name") or "",
+                    "full_name": full_name,
+                    "identification": it.get("identification") or "",
+                    "email": it.get("email") or "",
+                    "cellphone": it.get("contact_cellphone") or "",
+                    "indicator": it.get("contact_cellphone_indicator") or "57",
+                    "total_balance_vouchers": float(it.get("total_balance_vouchers") or 0),
+                }
+            )
+        return results
+
+    def create_customer(
+        self,
+        first_name: str,
+        last_name: str,
+        identification: str = "",
+        cellphone: str = "",
+        email: str = "",
+        indicator: str = "57",
+        tax_id_id: int = 3,
+        location_id: int | None = None,
+        register_id: int | None = None,
+    ) -> dict[str, Any]:
+        loc_id = location_id if location_id is not None else self.default_location_id
+        clean_phone = _clean_digits(cellphone)
+        if clean_phone.startswith("57") and len(clean_phone) > 10:
+            clean_phone = clean_phone[2:]
+
+        body: dict[str, Any] = {
+            "first_name": first_name.strip(),
+            "last_name": (last_name or ".").strip(),
+            "tax_id_id": tax_id_id,
+            "identification": _clean_digits(identification) or identification.strip() or None,
+            "contact_cellphone_indicator": _clean_digits(indicator) or "57",
+            "contact_cellphone_ind_iso2": "co",
+            "contact_cellphone": clean_phone or None,
+            "email": email.strip() or None,
+            "active": True,
+            "kind_person_id": 2,
+            "regime_id": 2,
+            "location_country_id": 1,
+            "source_location_id": loc_id,
+            "customer_is_staff": False,
+        }
+        # Drop None values so Laravel validation uses defaults
+        body = {k: v for k, v in body.items() if v is not None}
+
+        payload = self._api_post(
+            "/api/v1/customers",
+            json_body=body,
+            location_id=loc_id,
+            register_id=register_id,
+        )
+        result = (payload.get("data") or {}).get("result") or payload.get("data") or {}
+        if not isinstance(result, dict):
+            result = {}
+        full_name = (
+            result.get("full_name")
+            or f"{result.get('first_name') or first_name} {result.get('last_name') or last_name}".strip()
+        )
+        return {
+            "id": result.get("id"),
+            "uuid": result.get("uuid"),
+            "first_name": result.get("first_name") or first_name,
+            "last_name": result.get("last_name") or last_name,
+            "full_name": full_name,
+            "identification": result.get("identification") or identification,
+            "email": result.get("email") or email,
+            "cellphone": result.get("contact_cellphone") or clean_phone,
+        }
+
+    def get_services(
+        self,
+        location_id: int | None = None,
+        register_id: int | None = None,
+        search: str = "",
+    ) -> list[dict[str, Any]]:
+        loc_id = location_id if location_id is not None else self.default_location_id
+        query_obj = {
+            "active": {"eq": True},
+            "_c": {"findServiceForReservation": [search.strip(), loc_id, None, False]},
+            "_orderBy": ["name"],
+            "_with": ["prices"],
+            "_limit": 150,
+        }
+        payload = self._api_get(
+            "/api/v1/services",
+            params={"query": json.dumps(query_obj, separators=(",", ":"))},
+            location_id=loc_id,
+            register_id=register_id,
+        )
+        items = (((payload.get("data") or {}).get("result") or {}).get("items")) or []
+        services: list[dict[str, Any]] = []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            prices = it.get("prices") or []
+            # Pick price row matching location_id if available, otherwise first active price
+            picked = None
+            for p in prices:
+                if isinstance(p, dict) and p.get("active", True):
+                    if p.get("location_id") == loc_id:
+                        picked = p
+                        break
+            if picked is None:
+                for p in prices:
+                    if isinstance(p, dict) and p.get("active", True):
+                        picked = p
+                        break
+            if picked is None and prices and isinstance(prices[0], dict):
+                picked = prices[0]
+
+            duration_str = str((picked or {}).get("duration") or "01:00:00")
+            duration_min = 60
+            try:
+                parts = duration_str.split(":")
+                duration_min = int(parts[0]) * 60 + int(parts[1])
+                if duration_min <= 0:
+                    duration_min = 60
+            except Exception:
+                duration_min = 60
+
+            retail_price = float((picked or {}).get("retail_price") or 0)
+            services.append(
+                {
+                    "id": it.get("id"),
+                    "name": (it.get("name") or "").strip(),
+                    "category_id": it.get("category_id"),
+                    "price_id": (picked or {}).get("id"),
+                    "price": retail_price,
+                    "duration": duration_str,
+                    "duration_minutes": duration_min,
+                }
+            )
+        return services
+
+    def get_calendar_availability(
+        self,
+        date_str: str,
+        time_str: str,
+        duration_minutes: int = 60,
+        location_id: int | None = None,
+        register_id: int | None = None,
+    ) -> list[dict[str, Any]]:
+        loc_id = location_id if location_id is not None else self.default_location_id
+        staff_list = self.get_staff(location_id=loc_id, register_id=register_id)
+
+        # Requested slot window
+        t_clean = time_str.strip()[:5]
+        req_start = datetime.strptime(f"{date_str} {t_clean}", "%Y-%m-%d %H:%M")
+        req_end = req_start + timedelta(minutes=max(15, int(duration_minutes or 60)))
+
+        busy_staff_ids: dict[int, list[str]] = {}
+        try:
+            payload = self._api_post(
+                "/api/v1/calendars/events/view",
+                json_body={
+                    "load_location": True,
+                    "date": date_str,
+                    "start": date_str,
+                    "end": date_str,
+                    "view_type": "resourceView",
+                    "location_id": loc_id,
+                },
+                location_id=loc_id,
+                register_id=register_id,
+            )
+            result = (payload.get("data") or {}).get("result") or payload.get("data") or {}
+            events = result.get("events") if isinstance(result, dict) else (result if isinstance(result, list) else [])
+            if isinstance(events, dict):
+                events = list(events.values())
+            for ev in events or []:
+                if not isinstance(ev, dict):
+                    continue
+                ev_staff_id = ev.get("staff_id") or ev.get("resourceId")
+                if ev_staff_id is None:
+                    continue
+                try:
+                    sid = int(ev_staff_id)
+                except (TypeError, ValueError):
+                    continue
+                ev_start_raw = str(ev.get("start") or ev.get("start_date") or "").replace("T", " ")[:16]
+                ev_end_raw = str(ev.get("end") or ev.get("end_date") or "").replace("T", " ")[:16]
+                if len(ev_start_raw) < 16 or len(ev_end_raw) < 16:
+                    continue
+                try:
+                    ev_start = datetime.strptime(ev_start_raw, "%Y-%m-%d %H:%M")
+                    ev_end = datetime.strptime(ev_end_raw, "%Y-%m-%d %H:%M")
+                except ValueError:
+                    continue
+                # Overlap check: req_start < ev_end and req_end > ev_start
+                if req_start < ev_end and req_end > ev_start:
+                    title = str(ev.get("title") or "Ocupado").strip()
+                    busy_staff_ids.setdefault(sid, []).append(f"{ev_start_raw[11:16]}-{ev_end_raw[11:16]} ({title})")
+        except Exception:
+            # If calendar events endpoint fails, still return all active staff marked available=None
+            return [
+                {**s, "available": True, "conflicts": []}
+                for s in staff_list
+                if s.get("active", True)
+            ]
+
+        enriched: list[dict[str, Any]] = []
+        for s in staff_list:
+            if not s.get("active", True):
+                continue
+            sid = int(s["id"]) if s.get("id") is not None else -1
+            conflicts = busy_staff_ids.get(sid) or []
+            enriched.append(
+                {
+                    **s,
+                    "available": len(conflicts) == 0,
+                    "conflicts": conflicts,
+                }
+            )
+        enriched.sort(key=lambda x: (not x["available"], x["full_name"].lower()))
+        return enriched
+
+    def create_reservation(
+        self,
+        customer_id: int,
+        staff_id: int,
+        service_id: int,
+        date_str: str,
+        time_str: str,
+        duration_minutes: int = 60,
+        price_id: int | None = None,
+        price_value: float = 0,
+        note: str = "",
+        ignore_schedule: bool = False,
+        location_id: int | None = None,
+        register_id: int | None = None,
+    ) -> dict[str, Any]:
+        loc_id = location_id if location_id is not None else self.default_location_id
+        t_clean = time_str.strip()[:5]
+        start_dt = datetime.strptime(f"{date_str} {t_clean}", "%Y-%m-%d %H:%M")
+        dur_min = max(15, int(duration_minutes or 60))
+        end_dt = start_dt + timedelta(minutes=dur_min)
+        dur_h, dur_m = divmod(dur_min, 60)
+        duration_hhmmss = f"{dur_h:02d}:{dur_m:02d}:00"
+
+        detail: dict[str, Any] = {
+            "service_id": int(service_id),
+            "staff_id": int(staff_id),
+            "from_plan": False,
+            "from_combo": False,
+            "combo_id": None,
+            "selected_for_customer": False,
+            "is_available_staff": True,
+            "date": start_dt.strftime("%Y-%m-%d %H:%M:00"),
+            "start": start_dt.strftime("%H:%M:00"),
+            "end": end_dt.strftime("%H:%M:00"),
+            "duration": duration_hhmmss,
+            "price_id": int(price_id) if price_id is not None else None,
+            "price_value": float(price_value or 0),
+            "price_value_changed": False,
+        }
+
+        body: dict[str, Any] = {
+            "date": date_str,
+            "customer_id": int(customer_id),
+            "note": note.strip() or None,
+            "booked_by": "APP",
+            "ignore_schedule": bool(ignore_schedule),
+            "is_home_service": False,
+            "home_service_address": None,
+            "location_id": int(loc_id),
+            "user_id": self._user_id,
+            "details": [detail],
+            "notifications": [],
+            "repetitions": [],
+            "is_repetition": False,
+            "repeat_enable": False,
+            "repeat_frecuency_number": None,
+            "repeat_frecuency_string": None,
+            "repeat_ending": None,
+            "repeat_ending_date": None,
+        }
+
+        payload = self._api_post(
+            "/api/v1/reservations",
+            json_body=body,
+            location_id=loc_id,
+            register_id=register_id,
+        )
+        result = (payload.get("data") or {}).get("result") or payload.get("data") or {}
+        if not isinstance(result, dict):
+            result = {}
+        return {
+            "id": result.get("id"),
+            "uuid": result.get("uuid"),
+            "date": result.get("date") or date_str,
+            "state_id": result.get("state_id"),
+            "raw": result,
+        }
+
+    def get_billing_meta(
+        self,
+        location_id: int | None = None,
+        register_id: int | None = None,
+    ) -> dict[str, Any]:
+        loc_id = location_id if location_id is not None else self.default_location_id
+        reg_id = register_id if register_id is not None else self.default_register_id
+
+        pay_methods: list[dict[str, Any]] = []
+        try:
+            pm_payload = self._api_get(
+                "/api/v1/company/invoice_pay_methods",
+                params={"query": json.dumps({"active": {"eq": True}, "_limit": 100, "_orderBy": ["name"]}, separators=(",", ":"))},
+                location_id=loc_id,
+                register_id=reg_id,
+            )
+            pm_items = (((pm_payload.get("data") or {}).get("result") or {}).get("items")) or []
+            for it in pm_items:
+                if isinstance(it, dict) and it.get("active", True):
+                    pay_methods.append({"id": it.get("id"), "name": (it.get("name") or "").strip(), "slug": it.get("slug") or ""})
+        except Exception:
+            pass
+
+        voucher_categories: list[dict[str, Any]] = []
+        try:
+            vc_payload = self._api_get(
+                "/api/v1/vouchers/categories",
+                params={"query": json.dumps({"active": {"eq": True}, "_c": {"onlyForBilling": []}}, separators=(",", ":"))},
+                location_id=loc_id,
+                register_id=reg_id,
+            )
+            vc_items = (((vc_payload.get("data") or {}).get("result") or {}).get("items")) or []
+            for it in vc_items:
+                if isinstance(it, dict):
+                    voucher_categories.append({"id": it.get("id"), "name": (it.get("name") or "").strip()})
+        except Exception:
+            pass
+
+        register_state: dict[str, Any] = {"is_open": False, "state": "UNKNOWN"}
+        try:
+            rs_payload = self._api_get(
+                f"/api/v1/locations/registers/{loc_id}/default/currentState/{reg_id}",
+                location_id=loc_id,
+                register_id=reg_id,
+            )
+            res = (rs_payload.get("data") or {}).get("result") or {}
+            st = res.get("state") or {}
+            if isinstance(st, dict):
+                register_state = {
+                    "id": st.get("id"),
+                    "is_open": bool(st.get("is_open")),
+                    "state": st.get("state") or ("OPEN" if st.get("is_open") else "CLOSED"),
+                    "date": st.get("date"),
+                }
+        except Exception:
+            pass
+
+        return {
+            "location_id": loc_id,
+            "register_id": reg_id,
+            "payment_methods": pay_methods,
+            "voucher_categories": voucher_categories,
+            "register_state": register_state,
+        }
+
+    def create_deposit_transaction(
+        self,
+        customer_id: int,
+        amount: float,
+        pay_method_id: int,
+        voucher_category_id: int | None = None,
+        note: str = "",
+        location_id: int | None = None,
+        register_id: int | None = None,
+    ) -> dict[str, Any]:
+        loc_id = location_id if location_id is not None else self.default_location_id
+        reg_id = register_id if register_id is not None else self.default_register_id
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        amt = float(amount)
+
+        detail_item: dict[str, Any] = {
+            "type": "voucher",
+            "item_type": "VOUCHER",
+            "type_voucher": "NORMAL",
+            "quantity": 1,
+            "price": amt,
+            "unit_price": amt,
+            "total": amt,
+            "discount": 0,
+            "category_id": int(voucher_category_id) if voucher_category_id is not None else None,
+            "voucher_notes": note.strip() or "Abono cita desde CRM",
+            "description": note.strip() or "Abono cita desde CRM",
+        }
+
+        body: dict[str, Any] = {
+            "customer_id": int(customer_id),
+            "description": note.strip() or "Abono cita desde CRM",
+            "generate_as_electronic": False,
+            "discount": {"type": "VALUE", "value": 0},
+            "date": now_str,
+            "register_id": int(reg_id),
+            "location_id": int(loc_id),
+            "details": [detail_item],
+            "details_deleted": [],
+            "payments": [
+                {
+                    "invoice_pay_method_id": int(pay_method_id),
+                    "pay_method_id": int(pay_method_id),
+                    "value": amt,
+                    "amount": amt,
+                    "reference": note.strip() or "",
+                }
+            ],
+        }
+
+        payload = self._api_post(
+            "/api/v1/transactions",
+            json_body=body,
+            location_id=loc_id,
+            register_id=reg_id,
+        )
+        result = (payload.get("data") or {}).get("result") or payload.get("data") or {}
+        if not isinstance(result, dict):
+            result = {}
+        return {
+            "id": result.get("id"),
+            "full_consecutive": result.get("full_consecutive"),
+            "total": result.get("total") or amt,
+            "raw": result,
+        }
 
     def get_staff(
         self,

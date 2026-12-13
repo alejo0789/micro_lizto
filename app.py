@@ -65,6 +65,39 @@ class LoginPayload(BaseModel):
     tenant_slug: str | None = None
 
 
+class CreateCustomerPayload(BaseModel):
+    first_name: str
+    last_name: str = ""
+    identification: str = ""
+    cellphone: str = ""
+    email: str = ""
+    indicator: str = "57"
+    location_id: int | None = None
+
+
+class CreateReservationPayload(BaseModel):
+    customer_id: int
+    staff_id: int
+    service_id: int
+    date: str
+    time: str
+    duration_minutes: int = 60
+    price_id: int | None = None
+    price_value: float = 0
+    note: str = ""
+    ignore_schedule: bool = False
+    location_id: int | None = None
+
+
+class CreateDepositPayload(BaseModel):
+    customer_id: int
+    amount: float
+    pay_method_id: int
+    voucher_category_id: int | None = None
+    note: str = ""
+    location_id: int | None = None
+
+
 def _verify_internal_key(x_internal_key: str | None) -> None:
     if not INTERNAL_API_KEY:
         return
@@ -552,3 +585,192 @@ def export_clients(
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+@app.get("/api/customers/search")
+def search_customers(
+    q: str = Query(..., min_length=1),
+    location_id: int | None = Query(default=None),
+    limit: int = Query(default=15, ge=1, le=50),
+    x_internal_key: str | None = Header(default=None, alias="X-Internal-Key"),
+    x_lizto_session: str | None = Header(default=None, alias="X-Lizto-Session"),
+) -> dict[str, Any]:
+    _verify_internal_key(x_internal_key)
+    lizto_client, _ = _resolve_session(x_lizto_session)
+    loc = _resolve_location(location_id, lizto_client)
+    try:
+        items = lizto_client.search_customers(
+            search=q, location_id=loc.id, register_id=loc.register_id, limit=limit
+        )
+        return {"location_id": loc.id, "count": len(items), "items": items}
+    except LiztoAuthError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except LiztoError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Error buscando clientes en Lizto: {exc}") from exc
+
+
+@app.post("/api/customers")
+def create_customer(
+    payload: CreateCustomerPayload,
+    x_internal_key: str | None = Header(default=None, alias="X-Internal-Key"),
+    x_lizto_session: str | None = Header(default=None, alias="X-Lizto-Session"),
+) -> dict[str, Any]:
+    _verify_internal_key(x_internal_key)
+    lizto_client, _ = _resolve_session(x_lizto_session)
+    loc = _resolve_location(payload.location_id, lizto_client)
+    if not payload.first_name.strip():
+        raise HTTPException(status_code=400, detail="El nombre del cliente es obligatorio.")
+    try:
+        customer = lizto_client.create_customer(
+            first_name=payload.first_name,
+            last_name=payload.last_name,
+            identification=payload.identification,
+            cellphone=payload.cellphone,
+            email=payload.email,
+            indicator=payload.indicator,
+            location_id=loc.id,
+            register_id=loc.register_id,
+        )
+        return {"location_id": loc.id, "customer": customer}
+    except LiztoAuthError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except LiztoError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Error creando cliente en Lizto: {exc}") from exc
+
+
+@app.get("/api/services")
+def list_services(
+    q: str = Query(default=""),
+    location_id: int | None = Query(default=None),
+    x_internal_key: str | None = Header(default=None, alias="X-Internal-Key"),
+    x_lizto_session: str | None = Header(default=None, alias="X-Lizto-Session"),
+) -> dict[str, Any]:
+    _verify_internal_key(x_internal_key)
+    lizto_client, _ = _resolve_session(x_lizto_session)
+    loc = _resolve_location(location_id, lizto_client)
+    try:
+        items = lizto_client.get_services(location_id=loc.id, register_id=loc.register_id, search=q)
+        return {"location_id": loc.id, "count": len(items), "items": items}
+    except LiztoAuthError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except LiztoError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Error cargando servicios de Lizto: {exc}") from exc
+
+
+@app.get("/api/calendar/availability")
+def calendar_availability(
+    date_str: str = Query(..., alias="date"),
+    time_str: str = Query(..., alias="time"),
+    duration_minutes: int = Query(default=60, ge=15, le=480),
+    location_id: int | None = Query(default=None),
+    x_internal_key: str | None = Header(default=None, alias="X-Internal-Key"),
+    x_lizto_session: str | None = Header(default=None, alias="X-Lizto-Session"),
+) -> dict[str, Any]:
+    _verify_internal_key(x_internal_key)
+    lizto_client, _ = _resolve_session(x_lizto_session)
+    loc = _resolve_location(location_id, lizto_client)
+    valid_date = _validate_iso_date(date_str, "date")
+    try:
+        staff = lizto_client.get_calendar_availability(
+            date_str=valid_date,
+            time_str=time_str,
+            duration_minutes=duration_minutes,
+            location_id=loc.id,
+            register_id=loc.register_id,
+        )
+        return {"location_id": loc.id, "date": valid_date, "time": time_str, "staff": staff}
+    except LiztoAuthError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except LiztoError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Error consultando disponibilidad en Lizto: {exc}") from exc
+
+
+@app.post("/api/reservations")
+def create_reservation(
+    payload: CreateReservationPayload,
+    x_internal_key: str | None = Header(default=None, alias="X-Internal-Key"),
+    x_lizto_session: str | None = Header(default=None, alias="X-Lizto-Session"),
+) -> dict[str, Any]:
+    _verify_internal_key(x_internal_key)
+    lizto_client, _ = _resolve_session(x_lizto_session)
+    loc = _resolve_location(payload.location_id, lizto_client)
+    valid_date = _validate_iso_date(payload.date, "date")
+    try:
+        reservation = lizto_client.create_reservation(
+            customer_id=payload.customer_id,
+            staff_id=payload.staff_id,
+            service_id=payload.service_id,
+            date_str=valid_date,
+            time_str=payload.time,
+            duration_minutes=payload.duration_minutes,
+            price_id=payload.price_id,
+            price_value=payload.price_value,
+            note=payload.note,
+            ignore_schedule=payload.ignore_schedule,
+            location_id=loc.id,
+            register_id=loc.register_id,
+        )
+        return {"location_id": loc.id, "location_name": loc.name, "reservation": reservation}
+    except LiztoAuthError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except LiztoError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Error creando cita en Lizto: {exc}") from exc
+
+
+@app.get("/api/billing/meta")
+def billing_meta(
+    location_id: int | None = Query(default=None),
+    x_internal_key: str | None = Header(default=None, alias="X-Internal-Key"),
+    x_lizto_session: str | None = Header(default=None, alias="X-Lizto-Session"),
+) -> dict[str, Any]:
+    _verify_internal_key(x_internal_key)
+    lizto_client, _ = _resolve_session(x_lizto_session)
+    loc = _resolve_location(location_id, lizto_client)
+    try:
+        return lizto_client.get_billing_meta(location_id=loc.id, register_id=loc.register_id)
+    except LiztoAuthError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except LiztoError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Error cargando configuración de caja: {exc}") from exc
+
+
+@app.post("/api/vouchers/deposit")
+def create_deposit(
+    payload: CreateDepositPayload,
+    x_internal_key: str | None = Header(default=None, alias="X-Internal-Key"),
+    x_lizto_session: str | None = Header(default=None, alias="X-Lizto-Session"),
+) -> dict[str, Any]:
+    _verify_internal_key(x_internal_key)
+    lizto_client, _ = _resolve_session(x_lizto_session)
+    loc = _resolve_location(payload.location_id, lizto_client)
+    if payload.amount <= 0:
+        raise HTTPException(status_code=400, detail="El valor del abono debe ser mayor a 0.")
+    try:
+        tx = lizto_client.create_deposit_transaction(
+            customer_id=payload.customer_id,
+            amount=payload.amount,
+            pay_method_id=payload.pay_method_id,
+            voucher_category_id=payload.voucher_category_id,
+            note=payload.note,
+            location_id=loc.id,
+            register_id=loc.register_id,
+        )
+        return {"location_id": loc.id, "transaction": tx}
+    except LiztoAuthError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except LiztoError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Error registrando abono en Lizto: {exc}") from exc
