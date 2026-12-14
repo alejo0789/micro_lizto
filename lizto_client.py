@@ -611,6 +611,7 @@ class LiztoClient:
             clean_phone = clean_phone[2:]
 
         body: dict[str, Any] = {
+            "user_id": self._user_id,
             "first_name": first_name.strip(),
             "last_name": (last_name or ".").strip(),
             "tax_id_id": tax_id_id,
