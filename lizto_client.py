@@ -615,6 +615,7 @@ class LiztoClient:
             "last_name": (last_name or ".").strip(),
             "tax_id_id": tax_id_id,
             "identification": _clean_digits(identification) or identification.strip() or None,
+            "dv": None,
             "contact_cellphone_indicator": _clean_digits(indicator) or "57",
             "contact_cellphone_ind_iso2": "co",
             "contact_cellphone": clean_phone or None,
@@ -623,11 +624,26 @@ class LiztoClient:
             "kind_person_id": 2,
             "regime_id": 2,
             "location_country_id": 1,
+            "location_postal_code": "000000",
             "source_location_id": loc_id,
             "customer_is_staff": False,
+            "notes_display_on_booking": False,
+            "loyalty_enable": True,
+            "is_enterprise": False,
+            "is_blocked_to_online_booking": False,
+            "apply_customer_products_all_location": True,
+            "tax_obligations": [],
+            "related_tags": [],
+            "tags_accounting": [],
+            "log_notes": [],
+            "customer_extra_datas": [],
+            "customer_extra_enterprises": [],
+            "customer_addresses": [],
         }
-        # Drop None values so Laravel validation uses defaults
-        body = {k: v for k, v in body.items() if v is not None}
+        # Drop None values only for optional scalar contact fields
+        for opt_key in ("identification", "contact_cellphone", "email", "dv"):
+            if body.get(opt_key) is None:
+                body.pop(opt_key, None)
 
         payload = self._api_post(
             "/api/v1/customers",
