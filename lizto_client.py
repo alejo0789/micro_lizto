@@ -1185,6 +1185,101 @@ class LiztoClient:
             "raw": result,
         }
 
+    def get_cash_register_income(
+        self,
+        date_from: str,
+        date_to: str | None = None,
+        location_id: int | None = None,
+        register_id: int | None = None,
+        only_positive: bool = True,
+        poll_timeout_seconds: int = 25,
+    ) -> dict[str, Any]:
+        """Fetch daily income breakdown by payment account from salesMovementCashRegister."""
+        loc_id = location_id if location_id is not None else self.default_location_id
+        reg_id = register_id if register_id is not None else self.default_register_id
+        d_from = date_from
+        d_to = date_to or date_from
+
+        base_params: dict[str, Any] = {
+            "from": d_from,
+            "to": d_to,
+            "location_id": loc_id,
+            "register_id": reg_id,
+        }
+        payload = self._api_get(
+            "/api/v1/reports/salesMovementCashRegister",
+            params=base_params,
+            location_id=loc_id,
+            register_id=reg_id,
+        )
+        result = (payload.get("data") or {}).get("result") or {}
+
+        # Lizto queues this report asynchronously; poll with ruuid until data.details arrives.
+        if result.get("queued"):
+            ruuid = ((result.get("reportQueued") or {}).get("report_uuid")) or ""
+            if not ruuid:
+                raise LiztoError("Lizto encoló el reporte sin report_uuid.")
+            deadline = time.time() + max(5, poll_timeout_seconds)
+            ready_data = None
+            while time.time() < deadline:
+                time.sleep(1.5)
+                poll_payload = self._api_get(
+                    "/api/v1/reports/salesMovementCashRegister",
+                    params={**base_params, "ruuid": ruuid},
+                    location_id=loc_id,
+                    register_id=reg_id,
+                )
+                poll_res = (poll_payload.get("data") or {}).get("result") or {}
+                if isinstance(poll_res, dict) and isinstance(poll_res.get("data"), dict):
+                    ready_data = poll_res["data"]
+                    break
+            if ready_data is None:
+                raise LiztoError("El reporte de caja en Lizto tardó demasiado en generarse.")
+        else:
+            ready_data = result.get("data") if isinstance(result.get("data"), dict) else result
+
+        details = (ready_data or {}).get("details") or []
+        loc_row = next(
+            (d for d in details if isinstance(d, dict) and d.get("id") == loc_id),
+            details[0] if details and isinstance(details[0], dict) else {},
+        )
+
+        accounts: list[dict[str, Any]] = []
+        for pm in loc_row.get("pay_methods") or []:
+            if not isinstance(pm, dict):
+                continue
+            total_pm = float(pm.get("total_pay_method") or 0)
+            net_pm = float(pm.get("result_total") or 0)
+            if only_positive and total_pm <= 0 and net_pm <= 0:
+                continue
+            accounts.append(
+                {
+                    "id": pm.get("id"),
+                    "name": (pm.get("name") or "").strip(),
+                    "slug": (pm.get("slug") or "").strip(),
+                    "total": round(total_pm, 2),
+                    "net": round(net_pm, 2),
+                }
+            )
+
+        accounts.sort(key=lambda a: a["total"], reverse=True)
+        total_income = float(loc_row.get("total_incomes_location") or sum(a["total"] for a in accounts))
+        total_expenses = float(loc_row.get("total_expense_location") or 0)
+        net_total = float(loc_row.get("total_result_total_location") or (total_income - total_expenses))
+
+        return {
+            "from": d_from,
+            "to": d_to,
+            "location_id": loc_row.get("id") or loc_id,
+            "location_name": (loc_row.get("name") or f"Sede {loc_id}").strip(),
+            "register_id": reg_id,
+            "total_income": round(total_income, 2),
+            "total_expenses": round(total_expenses, 2),
+            "net_total": round(net_total, 2),
+            "accounts_count": len(accounts),
+            "accounts": accounts,
+        }
+
     def get_staff(
         self,
         location_id: int | None = None,

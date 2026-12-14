@@ -7,7 +7,7 @@ import os
 import secrets
 import threading
 import time
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +32,11 @@ CACHE_DIR.mkdir(exist_ok=True)
 
 INTERNAL_API_KEY = os.getenv("LIZTO_INTERNAL_API_KEY", "").strip()
 SESSION_TTL = int(os.getenv("LIZTO_SESSION_TTL", "14400"))  # 4 hours idle TTL
+COLOMBIA_TZ = timezone(timedelta(hours=-5))
+DAILY_INCOME_CHECK_ENABLED = os.getenv("LIZTO_DAILY_INCOME_CHECK_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
+DAILY_INCOME_CHECK_TIME = os.getenv("LIZTO_DAILY_INCOME_CHECK_TIME", "21:00").strip()
+DAILY_INCOME_LOCATIONS_RAW = os.getenv("LIZTO_DAILY_INCOME_LOCATIONS", "").strip()
+DAILY_INCOME_FILE = CACHE_DIR / "daily_income_latest.json"
 
 app = FastAPI(title="Lizto · Consulta de Clientes por Especialista", version="2.0.0")
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -776,3 +781,185 @@ def create_deposit(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Error registrando abono en Lizto: {exc}") from exc
+
+
+# ─── Daily Cash Register Income Validation (salesMovementCashRegister) ────────
+
+_daily_income_lock = threading.RLock()
+_daily_income_latest: dict[str, Any] | None = None
+_last_scheduled_run_date: str | None = None
+
+
+def _colombia_today_iso() -> str:
+    return datetime.now(COLOMBIA_TZ).date().isoformat()
+
+
+def _resolve_cash_register_client(x_lizto_session: str | None) -> LiztoClient:
+    if x_lizto_session:
+        client, _ = _resolve_session(x_lizto_session)
+        return client
+    if _default_client.email and _default_client.password:
+        return _default_client
+    raise HTTPException(
+        status_code=401,
+        detail="Se requiere X-Lizto-Session o configurar LIZTO_EMAIL y LIZTO_PASSWORD en el microservicio.",
+    )
+
+
+def _save_daily_income_snapshot(snapshot: dict[str, Any]) -> None:
+    global _daily_income_latest
+    with _daily_income_lock:
+        _daily_income_latest = snapshot
+        try:
+            DAILY_INCOME_FILE.write_text(
+                json.dumps(snapshot, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+
+def _load_daily_income_snapshot() -> dict[str, Any] | None:
+    with _daily_income_lock:
+        if _daily_income_latest is not None:
+            return _daily_income_latest
+        if DAILY_INCOME_FILE.exists():
+            try:
+                return json.loads(DAILY_INCOME_FILE.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        return None
+
+
+def _run_daily_income_validation(target_date: str | None = None) -> dict[str, Any]:
+    """Run cash-register income validation for configured/allowed locations using _default_client."""
+    d_iso = target_date or _colombia_today_iso()
+    if not _default_client.email or not _default_client.password:
+        raise LiztoAuthError("Faltan LIZTO_EMAIL o LIZTO_PASSWORD para ejecutar la validación automática.")
+
+    _default_client._ensure_session()
+    allowed = _default_client.get_allowed_locations() or LOCATIONS
+
+    if DAILY_INCOME_LOCATIONS_RAW:
+        wanted_ids = set()
+        for part in DAILY_INCOME_LOCATIONS_RAW.split(","):
+            part = part.strip()
+            if part.isdigit():
+                wanted_ids.add(int(part))
+        target_locs = [l for l in allowed if l.id in wanted_ids] or allowed
+    else:
+        target_locs = allowed
+
+    reports = []
+    for loc in target_locs:
+        rep = _default_client.get_cash_register_income(
+            date_from=d_iso,
+            date_to=d_iso,
+            location_id=loc.id,
+            register_id=loc.register_id,
+            only_positive=True,
+        )
+        reports.append(rep)
+        accounts_txt = ", ".join(f"{a['name']}: ${a['total']:,.0f}" for a in rep["accounts"]) or "Sin ingresos > 0"
+        print(
+            f"[DailyIncome {d_iso}] {rep['location_name']} | Total: ${rep['total_income']:,.0f} | {accounts_txt}",
+            flush=True,
+        )
+
+    snapshot = {
+        "date": d_iso,
+        "executed_at_colombia": datetime.now(COLOMBIA_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+        "scheduled_time": DAILY_INCOME_CHECK_TIME,
+        "locations_count": len(reports),
+        "reports": reports,
+    }
+    _save_daily_income_snapshot(snapshot)
+    return snapshot
+
+
+def _daily_income_scheduler_loop() -> None:
+    global _last_scheduled_run_date
+    try:
+        hh_str, mm_str = DAILY_INCOME_CHECK_TIME.split(":")
+        target_hh, target_mm = int(hh_str), int(mm_str)
+    except Exception:
+        target_hh, target_mm = 21, 0
+
+    print(
+        f"[DailyIncome] Scheduler activo: ejecutará todos los días a las {target_hh:02d}:{target_mm:02d} hora Colombia (UTC-5).",
+        flush=True,
+    )
+    while True:
+        try:
+            now_co = datetime.now(COLOMBIA_TZ)
+            today_iso = now_co.date().isoformat()
+            if (
+                _last_scheduled_run_date != today_iso
+                and (now_co.hour, now_co.minute) >= (target_hh, target_mm)
+            ):
+                _last_scheduled_run_date = today_iso
+                _run_daily_income_validation(today_iso)
+        except Exception as exc:
+            print(f"[DailyIncome] Error en validación programada: {exc}", flush=True)
+        time.sleep(30)
+
+
+@app.on_event("startup")
+def _start_daily_income_scheduler() -> None:
+    if DAILY_INCOME_CHECK_ENABLED and _default_client.email and _default_client.password:
+        t = threading.Thread(target=_daily_income_scheduler_loop, daemon=True)
+        t.start()
+
+
+@app.get("/api/reports/cash-register-income")
+def get_cash_register_income(
+    date_param: str | None = Query(default=None, alias="date"),
+    date_from: str | None = Query(default=None, alias="from"),
+    date_to: str | None = Query(default=None, alias="to"),
+    location_id: int | None = Query(default=None),
+    only_positive: bool = Query(default=True),
+    x_internal_key: str | None = Header(default=None, alias="X-Internal-Key"),
+    x_lizto_session: str | None = Header(default=None, alias="X-Lizto-Session"),
+) -> dict[str, Any]:
+    _verify_internal_key(x_internal_key)
+    lizto_client = _resolve_cash_register_client(x_lizto_session)
+
+    today_co = _colombia_today_iso()
+    d_from = _validate_iso_date(date_from or date_param or today_co, "from")
+    d_to = _validate_iso_date(date_to or date_param or d_from, "to")
+    if d_from > d_to:
+        raise HTTPException(
+            status_code=400, detail="La fecha 'Desde' no puede ser posterior a la fecha 'Hasta'."
+        )
+
+    loc = _resolve_location(location_id, lizto_client)
+    try:
+        return lizto_client.get_cash_register_income(
+            date_from=d_from,
+            date_to=d_to,
+            location_id=loc.id,
+            register_id=loc.register_id,
+            only_positive=only_positive,
+        )
+    except LiztoAuthError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except LiztoError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Error consultando ingresos de caja: {exc}") from exc
+
+
+@app.get("/api/reports/cash-register-income/latest")
+def get_latest_daily_income(
+    x_internal_key: str | None = Header(default=None, alias="X-Internal-Key"),
+) -> dict[str, Any]:
+    _verify_internal_key(x_internal_key)
+    snap = _load_daily_income_snapshot()
+    if not snap:
+        return {
+            "has_snapshot": False,
+            "scheduler_enabled": DAILY_INCOME_CHECK_ENABLED,
+            "scheduled_time_colombia": DAILY_INCOME_CHECK_TIME,
+            "message": "Aún no se ha ejecutado una validación programada de cierre del día.",
+        }
+    return {"has_snapshot": True, "scheduler_enabled": DAILY_INCOME_CHECK_ENABLED, **snap}
