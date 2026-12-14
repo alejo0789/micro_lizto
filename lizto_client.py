@@ -912,6 +912,97 @@ class LiztoClient:
         enriched.sort(key=lambda x: (not x["available"], x["full_name"].lower()))
         return enriched
 
+    def get_day_appointments(
+        self,
+        date_str: str,
+        location_id: int | None = None,
+        register_id: int | None = None,
+    ) -> list[dict[str, Any]]:
+        loc_id = location_id if location_id is not None else self.default_location_id
+        payload = self._api_post(
+            "/api/v1/calendars/events/view",
+            json_body={
+                "load_location": True,
+                "date": date_str,
+                "start": date_str,
+                "end": date_str,
+                "view_type": "resourceView",
+                "location_id": loc_id,
+            },
+            location_id=loc_id,
+            register_id=register_id,
+        )
+        result = (payload.get("data") or {}).get("result") or payload.get("data") or {}
+        if not isinstance(result, dict):
+            result = {}
+
+        appointments: list[dict[str, Any]] = []
+        seen_keys: set[tuple[Any, str]] = set()
+
+        for ev in result.get("events") or []:
+            if not isinstance(ev, dict):
+                continue
+            if not ev.get("is_reservation"):
+                continue
+            if ev.get("is_canceled") or not ev.get("active", True):
+                continue
+            if ev.get("state_id") == 3:
+                continue
+
+            detail = ev.get("detail") if isinstance(ev.get("detail"), dict) else {}
+            reservation = detail.get("reservation") if isinstance(detail.get("reservation"), dict) else {}
+            if reservation.get("is_canceled") or reservation.get("state_id") == 3:
+                continue
+
+            cust = reservation.get("customer") if isinstance(reservation.get("customer"), dict) else {}
+            if not cust and isinstance(reservation.get("user"), dict):
+                cust = reservation.get("user")
+
+            service = detail.get("service") if isinstance(detail.get("service"), dict) else {}
+            staff = detail.get("staff") if isinstance(detail.get("staff"), dict) else {}
+
+            full_name = (
+                cust.get("full_name")
+                or f"{cust.get('first_name') or ''} {cust.get('last_name') or ''}".strip()
+                or "Cliente"
+            )
+            first_name = str(cust.get("first_name") or "").strip() or full_name.split()[0]
+            raw_phone = cust.get("contact_cellphone") or cust.get("contact_phone") or ""
+            digits = _clean_digits(raw_phone)
+            if len(digits) == 10 and digits.startswith("3"):
+                digits = f"57{digits}"
+
+            start_hm = str(ev.get("start") or detail.get("start") or "")[:5]
+            end_hm = str(ev.get("end") or detail.get("end") or "")[:5]
+            customer_id = cust.get("id") or reservation.get("customer_id")
+            reservation_id = reservation.get("id") or detail.get("reservation_id") or ev.get("id")
+
+            dedup_key = (customer_id or digits or full_name.lower(), start_hm)
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+
+            appointments.append(
+                {
+                    "reservation_id": reservation_id,
+                    "event_id": ev.get("id"),
+                    "customer_id": customer_id,
+                    "customer_name": full_name,
+                    "first_name": first_name,
+                    "cellphone": digits,
+                    "raw_cellphone": str(raw_phone or ""),
+                    "date": date_str,
+                    "start_time": start_hm,
+                    "end_time": end_hm,
+                    "service_name": str(service.get("name") or ev.get("title") or "").strip(),
+                    "staff_name": str(staff.get("full_name") or "").strip(),
+                    "state_id": reservation.get("state_id") or ev.get("state_id"),
+                }
+            )
+
+        appointments.sort(key=lambda x: (x.get("start_time") or "", x.get("customer_name") or ""))
+        return appointments
+
     def create_reservation(
         self,
         customer_id: int,

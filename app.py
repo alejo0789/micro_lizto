@@ -699,6 +699,38 @@ def calendar_availability(
         raise HTTPException(status_code=500, detail=f"Error consultando disponibilidad en Lizto: {exc}") from exc
 
 
+@app.get("/api/calendar/appointments")
+def calendar_appointments(
+    date_str: str = Query(..., alias="date"),
+    location_id: int | None = Query(default=None),
+    x_internal_key: str | None = Header(default=None, alias="X-Internal-Key"),
+    x_lizto_session: str | None = Header(default=None, alias="X-Lizto-Session"),
+) -> dict[str, Any]:
+    _verify_internal_key(x_internal_key)
+    lizto_client, _ = _resolve_session(x_lizto_session)
+    loc = _resolve_location(location_id, lizto_client)
+    valid_date = _validate_iso_date(date_str, "date")
+    try:
+        items = lizto_client.get_day_appointments(
+            date_str=valid_date,
+            location_id=loc.id,
+            register_id=loc.register_id,
+        )
+        return {
+            "location_id": loc.id,
+            "location_name": loc.name,
+            "date": valid_date,
+            "count": len(items),
+            "items": items,
+        }
+    except LiztoAuthError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except LiztoError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Error consultando citas en Lizto: {exc}") from exc
+
+
 @app.post("/api/reservations")
 def create_reservation(
     payload: CreateReservationPayload,
