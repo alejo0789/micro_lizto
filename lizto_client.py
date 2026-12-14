@@ -220,8 +220,15 @@ class LiztoClient:
             resp_post.raise_for_status()
 
             if "/login" in resp_post.url.lower():
+                soup_err = BeautifulSoup(resp_post.text, "html.parser")
+                err_node = (
+                    soup_err.find(class_="invalid-feedback")
+                    or soup_err.find(class_="alert-danger")
+                    or soup_err.find(class_="help-block")
+                )
+                extra = f" ({err_node.get_text(strip=True)})" if err_node and err_node.get_text(strip=True) else ""
                 raise LiztoAuthError(
-                    "Login rechazado por Lizto. Verifica LIZTO_EMAIL y LIZTO_PASSWORD en .env."
+                    f"Inicio de sesión rechazado por Lizto{extra}. Verifica tu correo y contraseña de Lizto."
                 )
 
             post_meta = _extract_meta_from_html(resp_post.text)
@@ -629,8 +636,17 @@ class LiztoClient:
             register_id=register_id,
         )
         result = (payload.get("data") or {}).get("result") or payload.get("data") or {}
-        if not isinstance(result, dict):
-            result = {}
+        if isinstance(result, dict) and isinstance(result.get("customer"), dict):
+            result = result["customer"]
+        if not isinstance(result, dict) or result.get("id") is None:
+            # Fallback: search by identification or cellphone in case Lizto created it or it already existed
+            lookup_term = _clean_digits(identification) or clean_phone or first_name.strip()
+            if lookup_term:
+                found_list = self.search_customers(lookup_term, location_id=loc_id, register_id=register_id, limit=5)
+                if found_list:
+                    return found_list[0]
+            if not isinstance(result, dict):
+                result = {}
         full_name = (
             result.get("full_name")
             or f"{result.get('first_name') or first_name} {result.get('last_name') or last_name}".strip()
