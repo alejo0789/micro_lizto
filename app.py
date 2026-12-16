@@ -261,12 +261,26 @@ def _fetch_report_data(
         if now - ts < _REPORT_CACHE_TTL:
             return {**cached, "cached": True}
 
+    cached_staff_ids: list[int] | None = None
+    if staff_id is None:
+        staff_items: list[dict[str, Any]] | None = None
+        if loc.id in _staff_cache and (now - _staff_cache[loc.id][0]) < _STAFF_CACHE_TTL:
+            staff_items = _staff_cache[loc.id][1]
+        else:
+            disk = _load_staff_from_disk(loc.id)
+            if disk is not None:
+                _staff_cache[loc.id] = disk
+                staff_items = disk[1]
+        if staff_items:
+            cached_staff_ids = [int(s["id"]) for s in staff_items if s.get("id") is not None]
+
     raw = lizto_client.get_sales_by_staff(
         date_from=date_from,
         date_to=date_to,
         staff_id=staff_id,
         location_id=loc.id,
         register_id=loc.register_id,
+        staff_ids=cached_staff_ids,
     )
     details = raw["details"]
     customers = group_by_customer(details)
@@ -292,6 +306,8 @@ def _fetch_report_data(
             "raw_rows": len(details),
             "pages_fetched": raw["pages_fetched"],
             "truncated": raw["truncated"],
+            "aggregated_by_staff": bool(raw.get("aggregated_by_staff")),
+            "staff_queried_count": int(raw.get("staff_queried_count") or 0),
         },
         "customers": customers,
         "details": details,

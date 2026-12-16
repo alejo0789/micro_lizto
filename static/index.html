@@ -610,7 +610,9 @@
 
       btn.disabled = true;
       btn.textContent = "Consultando...";
-      $("tableContainer").innerHTML = `<div class="empty">Consultando Lizto...</div>`;
+      $("tableContainer").innerHTML = staffId
+        ? `<div class="empty">Consultando Lizto...</div>`
+        : `<div class="empty">Consultando Lizto... Si el día tiene muchos registros, se agruparán los especialistas automáticamente (puede tardar unos segundos).</div>`;
 
       const params = new URLSearchParams({
         from: dateFrom,
@@ -638,8 +640,10 @@
 
         if (data.summary.truncated) {
           showInfo("El rango consultado es muy amplio y se alcanzó el límite de páginas. Reduce el rango de fechas para ver el 100% de registros.");
+        } else if (data.summary.aggregated_by_staff) {
+          showInfo(`Lizto pidió exportar el reporte general, así que se consultaron y agruparon automáticamente ${data.summary.staff_queried_count} especialistas para mostrarte el total por cliente.`);
         } else if (data.cached) {
-          showInfo("Mostrando resultado guardado en caché (3 min) para cuidar el límite de peticiones de Lizto.");
+          showInfo("Mostrando resultado guardado en caché (5 min) para cuidar el límite de peticiones de Lizto.");
         }
 
         populateLocalStaffFilter();

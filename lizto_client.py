@@ -1482,9 +1482,11 @@ class LiztoClient:
             d_start = date.fromisoformat(date_from)
             d_end = date.fromisoformat(date_to)
             if d_start >= d_end:
+                if staff_id is None:
+                    raise
                 raise LiztoError(
-                    f"El día {date_from} tiene demasiados registros en Lizto para consultarlo sin filtrar. "
-                    "Selecciona un especialista o exporta el reporte directamente desde Lizto."
+                    f"El día {date_from} tiene demasiados registros en Lizto para este especialista. "
+                    "Exporta el reporte directamente desde Lizto."
                 )
             mid = d_start + timedelta(days=(d_end - d_start).days // 2)
             left_end = mid.isoformat()
@@ -1511,6 +1513,7 @@ class LiztoClient:
         register_id: int | None = None,
         per_page: int = 100,
         max_pages: int = 25,
+        staff_ids: list[int] | None = None,
     ) -> dict[str, Any]:
         loc_id = location_id if location_id is not None else self.default_location_id
         reg_id = register_id if register_id is not None else self.default_register_id
@@ -1525,24 +1528,68 @@ class LiztoClient:
         totals: dict[str, Any] = {"quantity_sale": 0.0}
         pages_fetched = 0
         truncated = False
+        aggregated_by_staff = False
+        staff_queried_count = 0
 
         cursor = d_start
         while cursor <= d_end:
             chunk_end = min(cursor + timedelta(days=max_chunk_days - 1), d_end)
-            d_chunk, t_chunk, p_chunk, tr_chunk = self._fetch_sales_chunk(
-                date_from=cursor.isoformat(),
-                date_to=chunk_end.isoformat(),
-                staff_id=staff_id,
-                loc_id=loc_id,
-                reg_id=reg_id,
-                per_page=per_page,
-                max_pages=max_pages,
-            )
-            all_details.extend(d_chunk)
-            totals["quantity_sale"] += float(t_chunk.get("quantity_sale") or 0)
-            pages_fetched += p_chunk
-            truncated = truncated or tr_chunk
-            cursor = chunk_end + timedelta(days=1)
+            try:
+                d_chunk, t_chunk, p_chunk, tr_chunk = self._fetch_sales_chunk(
+                    date_from=cursor.isoformat(),
+                    date_to=chunk_end.isoformat(),
+                    staff_id=staff_id,
+                    loc_id=loc_id,
+                    reg_id=reg_id,
+                    per_page=per_page,
+                    max_pages=max_pages,
+                )
+                all_details.extend(d_chunk)
+                totals["quantity_sale"] += float(t_chunk.get("quantity_sale") or 0)
+                pages_fetched += p_chunk
+                truncated = truncated or tr_chunk
+                cursor = chunk_end + timedelta(days=1)
+            except LiztoReportTooLargeError:
+                if staff_id is not None:
+                    raise
+                # Lizto queued/rejected the unfiltered query for [cursor, d_end].
+                # Fall back to querying each specialist individually and merging.
+                resolved_ids: list[int] = []
+                if staff_ids:
+                    resolved_ids = [int(sid) for sid in staff_ids if sid is not None]
+                else:
+                    staff_list = self.get_staff(location_id=loc_id, register_id=reg_id)
+                    resolved_ids = [
+                        int(s["id"]) for s in staff_list if s.get("id") is not None
+                    ]
+                if not resolved_ids:
+                    raise LiztoError(
+                        "Lizto requiere filtrar por especialista para este día, pero no se encontraron especialistas."
+                    )
+
+                aggregated_by_staff = True
+                staff_queried_count = len(resolved_ids)
+                for idx, sid in enumerate(resolved_ids):
+                    s_cursor = cursor
+                    while s_cursor <= d_end:
+                        s_end = min(s_cursor + timedelta(days=13), d_end)
+                        d_chunk, t_chunk, p_chunk, tr_chunk = self._fetch_sales_chunk(
+                            date_from=s_cursor.isoformat(),
+                            date_to=s_end.isoformat(),
+                            staff_id=sid,
+                            loc_id=loc_id,
+                            reg_id=reg_id,
+                            per_page=per_page,
+                            max_pages=max_pages,
+                        )
+                        all_details.extend(d_chunk)
+                        totals["quantity_sale"] += float(t_chunk.get("quantity_sale") or 0)
+                        pages_fetched += p_chunk
+                        truncated = truncated or tr_chunk
+                        s_cursor = s_end + timedelta(days=1)
+                    if idx + 1 < len(resolved_ids):
+                        time.sleep(0.12)
+                break
 
         # Deduplicate rows in case of overlapping pagination boundaries.
         seen_ids: set[Any] = set()
@@ -1561,6 +1608,8 @@ class LiztoClient:
             "totals": totals,
             "pages_fetched": pages_fetched,
             "truncated": truncated,
+            "aggregated_by_staff": aggregated_by_staff,
+            "staff_queried_count": staff_queried_count,
         }
 
     @staticmethod
