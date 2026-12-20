@@ -787,7 +787,7 @@ class LiztoClient:
         if not isinstance(result, dict):
             result = {}
 
-        # 1. Specialists working that day (excluding "Primero Disponible" id=1 and day-off staff)
+        # 1. Specialists working that day (including "Primero Disponible" id=1, excluding day-off staff)
         unavailable_ids: set[int] = set()
         for u in result.get("staff_not_available_day") or []:
             if isinstance(u, dict) and u.get("id") is not None:
@@ -806,7 +806,7 @@ class LiztoClient:
             if sid_raw is None:
                 continue
             sid = int(sid_raw)
-            if sid == 1 or sid in unavailable_ids or not s.get("active", True):
+            if sid in unavailable_ids or not s.get("active", True):
                 continue
             full_name = (
                 s.get("full_name")
@@ -827,7 +827,7 @@ class LiztoClient:
         # Fallback to full staff list if events/view didn't return staff
         if not working_staff:
             for s in self.get_staff(location_id=loc_id, register_id=register_id):
-                if s.get("active", True) and s.get("id") != 1 and s.get("id") not in unavailable_ids:
+                if s.get("active", True) and s.get("id") not in unavailable_ids:
                     sid = int(s["id"])
                     if s.get("calendar_id") is not None:
                         cal_to_staff_id[int(s["calendar_id"])] = sid
@@ -909,7 +909,7 @@ class LiztoClient:
                 }
             )
 
-        enriched.sort(key=lambda x: (not x["available"], x["full_name"].lower()))
+        enriched.sort(key=lambda x: (0 if int(x["id"]) == 1 else (1 if x["available"] else 2), x["full_name"].lower()))
         return enriched
 
     def get_day_appointments(
