@@ -1081,6 +1081,142 @@ class LiztoClient:
             "raw": result,
         }
 
+    def get_inventory_products(
+        self,
+        location_id: int | None = None,
+        register_id: int | None = None,
+        include_inactive: bool = False,
+    ) -> list[dict[str, Any]]:
+        loc_id = location_id if location_id is not None else self.default_location_id
+        reg_id = register_id if register_id is not None else self.default_register_id
+
+        all_items: list[dict[str, Any]] = []
+        seen_ids: set[int] = set()
+        limit = 500
+        last_id = 0
+        while True:
+            query_obj: dict[str, Any] = {"_limit": limit, "_with": ["locations"]}
+            if last_id > 0:
+                query_obj["_filters"] = [{"key": "id", "value": last_id, "operator": ">"}]
+            payload = self._api_get(
+                "/api/v1/products",
+                params={"query": json.dumps(query_obj, separators=(",", ":"))},
+                location_id=loc_id,
+                register_id=reg_id,
+            )
+            result = (payload.get("data") or {}).get("result") or {}
+            items = result.get("items") or []
+            if not items:
+                break
+            new_count = 0
+            batch_max_id = last_id
+            for it in items:
+                if not isinstance(it, dict) or it.get("id") is None:
+                    continue
+                pid = int(it["id"])
+                if pid > batch_max_id:
+                    batch_max_id = pid
+                if pid not in seen_ids:
+                    seen_ids.add(pid)
+                    all_items.append(it)
+                    new_count += 1
+            total_count = int(result.get("count") or 0)
+            if len(items) < limit or new_count == 0 or (total_count > 0 and len(all_items) >= total_count) or batch_max_id <= last_id:
+                break
+            last_id = batch_max_id
+
+        products: list[dict[str, Any]] = []
+        for it in all_items:
+            if not isinstance(it, dict):
+                continue
+            locs = it.get("locations") or []
+            loc_match = next(
+                (l for l in locs if isinstance(l, dict) and int(l.get("id") or 0) == int(loc_id)),
+                None,
+            )
+            pivot = (loc_match.get("pivot") or {}) if isinstance(loc_match, dict) else {}
+            is_active = bool(it.get("active", True)) and bool(pivot.get("active", True))
+            if not include_inactive and not is_active:
+                continue
+
+            raw_qty = pivot.get("quantity") if pivot.get("quantity") is not None else it.get("quantity")
+            raw_avail = (
+                pivot.get("quantity_available")
+                if pivot.get("quantity_available") is not None
+                else it.get("quantity_available")
+            )
+            raw_blocked = pivot.get("quantity_blocked") if pivot.get("quantity_blocked") is not None else it.get("quantity_blocked")
+
+            products.append(
+                {
+                    "product_id": int(it["id"]),
+                    "name": (it.get("name") or "").strip(),
+                    "sku": (it.get("sku") or "").strip(),
+                    "bar_code": (it.get("bar_code") or "").strip(),
+                    "stock_control": bool(it.get("stock_control", True)),
+                    "can_sell": bool(it.get("can_sell", True)),
+                    "sale_price": float(it.get("sale_price") or 0),
+                    "avg_unit_cost": float(pivot.get("avg_unit_cost") or it.get("cost") or 0),
+                    "quantity": _normalize_inventory_qty(raw_qty),
+                    "quantity_blocked": _normalize_inventory_qty(raw_blocked),
+                    "quantity_available": _normalize_inventory_qty(raw_avail),
+                    "minimum_amount": _normalize_inventory_qty(pivot.get("minimum_amount")),
+                    "active": is_active,
+                }
+            )
+
+        products.sort(key=lambda p: p["name"].lower())
+        return products
+
+    def subtrack_product_stock(
+        self,
+        product_id: int,
+        quantity: float,
+        annotations: str = "",
+        cost: float | None = None,
+        code_movement_type: int = 201,
+        date_str: str | None = None,
+        location_id: int | None = None,
+        register_id: int | None = None,
+    ) -> dict[str, Any]:
+        loc_id = location_id if location_id is not None else self.default_location_id
+        reg_id = register_id if register_id is not None else self.default_register_id
+        use_date = date_str or datetime.now().strftime("%Y-%m-%d")
+
+        # Resolve last_cost if not provided
+        resolved_cost = cost
+        if resolved_cost is None:
+            try:
+                p_list = self.get_inventory_products(location_id=loc_id, register_id=reg_id, include_inactive=True)
+                match = next((x for x in p_list if int(x["product_id"]) == int(product_id)), None)
+                resolved_cost = float(match["avg_unit_cost"]) if match else 0.0
+            except Exception:
+                resolved_cost = 0.0
+
+        body: dict[str, Any] = {
+            "date": use_date,
+            "code_movement_type": int(code_movement_type),
+            "location_id": int(loc_id),
+            "details": [
+                {
+                    "quantity": float(quantity),
+                    "cost": float(resolved_cost or 0),
+                    "annotations": (annotations or "Uso interno CRM").strip(),
+                    "product_id": int(product_id),
+                }
+            ],
+        }
+        if self._user_id is not None:
+            body["user_id"] = int(self._user_id)
+
+        resp = self._api_post(
+            f"/api/v1/products/{int(product_id)}/stock/subtrack",
+            json_body=body,
+            location_id=loc_id,
+            register_id=reg_id,
+        )
+        return resp
+
     def get_billing_meta(
         self,
         location_id: int | None = None,
@@ -1768,3 +1904,9 @@ def group_by_customer(details: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
     customers.sort(key=lambda c: c["last_visit"] or "", reverse=True)
     return customers
+
+
+def _normalize_inventory_qty(val: Any) -> int | float:
+    num = float(val or 0)
+    return int(num) if num.is_integer() else round(num, 2)
+

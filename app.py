@@ -104,6 +104,16 @@ class CreateDepositPayload(BaseModel):
     location_id: int | None = None
 
 
+class SubtrackStockPayload(BaseModel):
+    product_id: int
+    quantity: float
+    annotations: str = ""
+    cost: float | None = None
+    code_movement_type: int = 201
+    date: str | None = None
+    location_id: int | None = None
+
+
 def _verify_internal_key(x_internal_key: str | None) -> None:
     if not INTERNAL_API_KEY:
         return
@@ -957,6 +967,67 @@ def _start_daily_income_scheduler() -> None:
     if DAILY_INCOME_CHECK_ENABLED and _default_client.email and _default_client.password:
         t = threading.Thread(target=_daily_income_scheduler_loop, daemon=True)
         t.start()
+
+
+@app.get("/api/inventory/products")
+def get_inventory_products(
+    location_id: int | None = Query(default=None),
+    include_inactive: bool = Query(default=False),
+    x_internal_key: str | None = Header(default=None, alias="X-Internal-Key"),
+    x_lizto_session: str | None = Header(default=None, alias="X-Lizto-Session"),
+) -> dict[str, Any]:
+    _verify_internal_key(x_internal_key)
+    lizto_client, _ = _resolve_session(x_lizto_session)
+    loc = _resolve_location(location_id, lizto_client)
+    try:
+        items = lizto_client.get_inventory_products(
+            location_id=loc.id,
+            register_id=loc.register_id,
+            include_inactive=include_inactive,
+        )
+        return {
+            "location_id": loc.id,
+            "location_name": loc.name,
+            "count": len(items),
+            "items": items,
+        }
+    except LiztoAuthError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except LiztoError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Error consultando inventario en Lizto: {exc}") from exc
+
+
+@app.post("/api/inventory/subtrack")
+def subtrack_inventory_stock(
+    payload: SubtrackStockPayload,
+    x_internal_key: str | None = Header(default=None, alias="X-Internal-Key"),
+    x_lizto_session: str | None = Header(default=None, alias="X-Lizto-Session"),
+) -> dict[str, Any]:
+    _verify_internal_key(x_internal_key)
+    lizto_client, _ = _resolve_session(x_lizto_session)
+    loc = _resolve_location(payload.location_id, lizto_client)
+    if payload.quantity <= 0:
+        raise HTTPException(status_code=400, detail="La cantidad debe ser mayor a 0.")
+    try:
+        resp = lizto_client.subtrack_product_stock(
+            product_id=payload.product_id,
+            quantity=payload.quantity,
+            annotations=payload.annotations,
+            cost=payload.cost,
+            code_movement_type=payload.code_movement_type,
+            date_str=payload.date,
+            location_id=loc.id,
+            register_id=loc.register_id,
+        )
+        return {"ok": True, "location_id": loc.id, "lizto": resp}
+    except LiztoAuthError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except LiztoError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Error descontando stock en Lizto: {exc}") from exc
 
 
 @app.get("/api/reports/cash-register-income")
