@@ -674,19 +674,32 @@ def create_customer(
         raise HTTPException(status_code=500, detail=f"Error creando cliente en Lizto: {exc}") from exc
 
 
+_services_cache: dict[tuple[int, str], tuple[float, list[dict[str, Any]]]] = {}
+_SERVICES_CACHE_TTL = 900  # 15 minutes
+
+
 @app.get("/api/services")
 def list_services(
     q: str = Query(default=""),
     location_id: int | None = Query(default=None),
+    refresh: bool = Query(default=False),
     x_internal_key: str | None = Header(default=None, alias="X-Internal-Key"),
     x_lizto_session: str | None = Header(default=None, alias="X-Lizto-Session"),
 ) -> dict[str, Any]:
     _verify_internal_key(x_internal_key)
     lizto_client, _ = _resolve_session(x_lizto_session)
     loc = _resolve_location(location_id, lizto_client)
+    cache_key = (loc.id, q.strip().lower())
+    now = time.time()
+    if not refresh and cache_key in _services_cache:
+        ts, cached_items = _services_cache[cache_key]
+        if now - ts < _SERVICES_CACHE_TTL and cached_items:
+            return {"location_id": loc.id, "count": len(cached_items), "items": cached_items, "cached": True}
     try:
         items = lizto_client.get_services(location_id=loc.id, register_id=loc.register_id, search=q)
-        return {"location_id": loc.id, "count": len(items), "items": items}
+        if items:
+            _services_cache[cache_key] = (now, items)
+        return {"location_id": loc.id, "count": len(items), "items": items, "cached": False}
     except LiztoAuthError as exc:
         raise HTTPException(status_code=401, detail=str(exc)) from exc
     except LiztoError as exc:
@@ -1092,10 +1105,12 @@ def get_sales_by_customer_report(
     min_total: float = Query(default=0),
     max_total: float | None = Query(default=None),
     service: str = Query(default=""),
-    enrich_phones: bool = Query(default=True),
+    refresh: bool = Query(default=False),
     x_internal_key: str | None = Header(default=None, alias="X-Internal-Key"),
     x_lizto_session: str | None = Header(default=None, alias="X-Lizto-Session"),
 ) -> dict[str, Any]:
+    import unicodedata
+
     _verify_internal_key(x_internal_key)
     lizto_client, _cache_scope = _resolve_session(x_lizto_session)
     loc = _resolve_location(location_id, lizto_client)
@@ -1105,19 +1120,92 @@ def get_sales_by_customer_report(
         raise HTTPException(
             status_code=400, detail="La fecha 'Desde' no puede ser posterior a la fecha 'Hasta'."
         )
+    if (date.fromisoformat(d_to) - date.fromisoformat(d_from)).days > 31:
+        raise HTTPException(
+            status_code=400,
+            detail="El rango máximo para Ventas por Cliente es de 31 días (1 mes). Consulta mes a mes o por quincenas.",
+        )
+
+    def _norm_q(s: str) -> str:
+        txt = unicodedata.normalize("NFD", str(s or ""))
+        return "".join(ch for ch in txt if unicodedata.category(ch) != "Mn").lower().strip()
 
     try:
-        data = lizto_client.get_sales_by_customer(
-            date_from=d_from,
-            date_to=d_to,
-            location_id=loc.id,
-            register_id=loc.register_id,
-            min_total=min_total,
-            max_total=max_total,
-            service_query=service,
-            enrich_phones=enrich_phones,
-        )
-        return {**data, "location_name": loc.name}
+        raw_report = _fetch_report_data(lizto_client, _cache_scope, loc, None, d_from, d_to, refresh=refresh)
+        all_customers = raw_report.get("customers") or []
+        svc_q_norm = _norm_q(service)
+
+        filtered_customers: list[dict[str, Any]] = []
+        total_sales_sum = 0.0
+        for c in all_customers:
+            visits = c.get("visits") or []
+            if svc_q_norm:
+                matched_visits = [
+                    v for v in visits if svc_q_norm in _norm_q(v.get("item_name") or "")
+                ]
+                if not matched_visits:
+                    continue
+                seen_tx: dict[Any, float] = {}
+                for v in matched_visits:
+                    tx_id = v.get("transaction_id") or f"{v.get('transaction_date')}_{v.get('document')}"
+                    if tx_id not in seen_tx:
+                        seen_tx[tx_id] = float(v.get("transaction_total") or 0)
+                total_spent = round(sum(seen_tx.values()), 2)
+                active_visits = matched_visits
+            else:
+                total_spent = round(float(c.get("total_spent") or 0), 2)
+                active_visits = visits
+
+            if total_spent < float(min_total or 0):
+                continue
+            if max_total is not None and total_spent > float(max_total):
+                continue
+
+            total_sales_sum += total_spent
+            items_formatted = [
+                {
+                    "date": v.get("transaction_date") or "",
+                    "document": v.get("document") or "",
+                    "item_name": v.get("item_name") or "",
+                    "item_type": v.get("item_type") or "",
+                    "staff_name": v.get("staff_name") or "",
+                    "quantity": v.get("quantity_sale") or 1,
+                    "amount": round(float(v.get("transaction_total") or 0), 2),
+                }
+                for v in active_visits
+            ]
+            filtered_customers.append(
+                {
+                    "customer_id": c.get("customer_id"),
+                    "customer_name": c.get("customer_name") or "",
+                    "customer_identification": c.get("customer_identification") or "",
+                    "cellphone": c.get("cellphone") or "",
+                    "cellphone_raw": c.get("cellphone_raw") or "",
+                    "whatsapp_url": c.get("whatsapp_url") or "",
+                    "email": "",
+                    "first_visit": c.get("first_visit") or "",
+                    "last_visit": c.get("last_visit") or "",
+                    "transaction_count": c.get("transaction_count") or len(active_visits),
+                    "items_count": len(active_visits),
+                    "services": c.get("services") or [],
+                    "services_summary": c.get("services_summary") or "",
+                    "specialists": c.get("specialists") or [],
+                    "total_spent": total_spent,
+                    "items": items_formatted,
+                }
+            )
+
+        filtered_customers.sort(key=lambda x: x["total_spent"], reverse=True)
+        return {
+            "date_from": d_from,
+            "date_to": d_to,
+            "location_id": loc.id,
+            "location_name": loc.name,
+            "total_customers": len(filtered_customers),
+            "total_sales": round(total_sales_sum, 2),
+            "cached": bool(raw_report.get("cached")),
+            "customers": filtered_customers,
+        }
     except LiztoAuthError as exc:
         raise HTTPException(status_code=401, detail=str(exc)) from exc
     except LiztoError as exc:

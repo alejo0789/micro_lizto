@@ -1591,12 +1591,18 @@ class LiztoClient:
                 if staff_id is not None:
                     params["staff_id"] = staff_id
 
-                payload = self._api_get(
-                    "/api/v1/reports/salesByStaffToCustomer",
-                    params=params,
-                    location_id=loc_id,
-                    register_id=reg_id,
-                )
+                try:
+                    payload = self._api_get(
+                        "/api/v1/reports/salesByStaffToCustomer",
+                        params=params,
+                        location_id=loc_id,
+                        register_id=reg_id,
+                    )
+                except LiztoError as api_exc:
+                    msg_low = str(api_exc).lower()
+                    if any(k in msg_low for k in ("ya se esta generando", "reportes generados", "en cola")):
+                        raise LiztoReportTooLargeError(str(api_exc)) from api_exc
+                    raise
                 pages_fetched += 1
                 result = (payload.get("data") or {}).get("result") or {}
                 if result.get("queued"):
@@ -1707,7 +1713,13 @@ class LiztoClient:
 
                 aggregated_by_staff = True
                 staff_queried_count = len(resolved_ids)
-                for idx, sid in enumerate(resolved_ids):
+                self._ensure_session(location_id=loc_id, register_id=reg_id)
+
+                def _fetch_for_staff(sid: int) -> tuple[list[dict[str, Any]], float, int, bool]:
+                    s_details: list[dict[str, Any]] = []
+                    s_qty = 0.0
+                    s_pages = 0
+                    s_trunc = False
                     s_cursor = cursor
                     while s_cursor <= d_end:
                         s_end = min(s_cursor + timedelta(days=13), d_end)
@@ -1720,13 +1732,22 @@ class LiztoClient:
                             per_page=per_page,
                             max_pages=max_pages,
                         )
-                        all_details.extend(d_chunk)
-                        totals["quantity_sale"] += float(t_chunk.get("quantity_sale") or 0)
-                        pages_fetched += p_chunk
-                        truncated = truncated or tr_chunk
+                        s_details.extend(d_chunk)
+                        s_qty += float(t_chunk.get("quantity_sale") or 0)
+                        s_pages += p_chunk
+                        s_trunc = s_trunc or tr_chunk
                         s_cursor = s_end + timedelta(days=1)
-                    if idx + 1 < len(resolved_ids):
-                        time.sleep(0.12)
+                        if s_cursor <= d_end:
+                            time.sleep(0.15)
+                    time.sleep(0.12)
+                    return s_details, s_qty, s_pages, s_trunc
+
+                with ThreadPoolExecutor(max_workers=1) as pool_ex:
+                    for s_details, s_qty, s_pages, s_trunc in pool_ex.map(_fetch_for_staff, resolved_ids):
+                        all_details.extend(s_details)
+                        totals["quantity_sale"] += s_qty
+                        pages_fetched += s_pages
+                        truncated = truncated or s_trunc
                 break
 
         # Deduplicate rows in case of overlapping pagination boundaries.
@@ -1760,7 +1781,7 @@ class LiztoClient:
         max_total: float | None = None,
         service_query: str = "",
         enrich_phones: bool = True,
-        poll_timeout_seconds: int = 40,
+        poll_timeout_seconds: int = 60,
     ) -> dict[str, Any]:
         """Fetch customer sales from Lizto /reports/salesByCustomer (queued JSON + ruuid polling)."""
         loc_id = location_id if location_id is not None else self.default_location_id
@@ -1787,13 +1808,19 @@ class LiztoClient:
             deadline = time.time() + max(5, poll_timeout_seconds)
             ready_data = None
             while time.time() < deadline:
-                time.sleep(1.5)
-                poll_payload = self._api_get(
-                    "/api/v1/reports/salesByCustomer",
-                    params={**base_params, "ruuid": ruuid},
-                    location_id=loc_id,
-                    register_id=reg_id,
-                )
+                time.sleep(2.0)
+                try:
+                    poll_payload = self._api_get(
+                        "/api/v1/reports/salesByCustomer",
+                        params={**base_params, "ruuid": ruuid},
+                        location_id=loc_id,
+                        register_id=reg_id,
+                    )
+                except (LiztoError, requests.HTTPError) as poll_exc:
+                    msg_low = str(poll_exc).lower()
+                    if any(k in msg_low for k in ("file not found", "no encontrado", "pendiente", "generando", "404")):
+                        continue
+                    raise
                 poll_res = (poll_payload.get("data") or {}).get("result") or {}
                 if isinstance(poll_res, dict) and isinstance(poll_res.get("data"), dict):
                     ready_data = poll_res["data"]
