@@ -6,9 +6,11 @@ import re
 import threading
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any
+import unicodedata
 from urllib.parse import unquote
 
 import requests
@@ -1746,6 +1748,253 @@ class LiztoClient:
             "truncated": truncated,
             "aggregated_by_staff": aggregated_by_staff,
             "staff_queried_count": staff_queried_count,
+        }
+
+    def get_sales_by_customer(
+        self,
+        date_from: str,
+        date_to: str,
+        location_id: int | None = None,
+        register_id: int | None = None,
+        min_total: float = 0,
+        max_total: float | None = None,
+        service_query: str = "",
+        enrich_phones: bool = True,
+        poll_timeout_seconds: int = 40,
+    ) -> dict[str, Any]:
+        """Fetch customer sales from Lizto /reports/salesByCustomer (queued JSON + ruuid polling)."""
+        loc_id = location_id if location_id is not None else self.default_location_id
+        reg_id = register_id if register_id is not None else self.default_register_id
+
+        base_params: dict[str, Any] = {
+            "from": date_from,
+            "to": date_to,
+            "location_id": loc_id,
+            "register_id": reg_id,
+        }
+        payload = self._api_get(
+            "/api/v1/reports/salesByCustomer",
+            params=base_params,
+            location_id=loc_id,
+            register_id=reg_id,
+        )
+        result = (payload.get("data") or {}).get("result") or {}
+
+        if result.get("queued"):
+            ruuid = ((result.get("reportQueued") or {}).get("report_uuid")) or ""
+            if not ruuid:
+                raise LiztoError("Lizto encoló el reporte de ventas por cliente sin report_uuid.")
+            deadline = time.time() + max(5, poll_timeout_seconds)
+            ready_data = None
+            while time.time() < deadline:
+                time.sleep(1.5)
+                poll_payload = self._api_get(
+                    "/api/v1/reports/salesByCustomer",
+                    params={**base_params, "ruuid": ruuid},
+                    location_id=loc_id,
+                    register_id=reg_id,
+                )
+                poll_res = (poll_payload.get("data") or {}).get("result") or {}
+                if isinstance(poll_res, dict) and isinstance(poll_res.get("data"), dict):
+                    ready_data = poll_res["data"]
+                    break
+            if ready_data is None:
+                raise LiztoError("El reporte de ventas por cliente en Lizto tardó demasiado en generarse.")
+        else:
+            ready_data = result.get("data") if isinstance(result.get("data"), dict) else result
+
+        raw_details = (ready_data or {}).get("details") or []
+
+        def _norm_q(s: str) -> str:
+            txt = unicodedata.normalize("NFD", str(s or ""))
+            return "".join(ch for ch in txt if unicodedata.category(ch) != "Mn").lower().strip()
+
+        svc_q_norm = _norm_q(service_query)
+
+        buckets: dict[int, dict[str, Any]] = {}
+        for row in raw_details:
+            if not isinstance(row, dict):
+                continue
+            tx = row.get("transaction") or {}
+            item = row.get("item") or {}
+            staff = row.get("staff") or {}
+            row_details = row.get("details") or {}
+
+            docs = (
+                (row_details.get("receipts") or [])
+                + (row_details.get("invoices") or [])
+                + (row_details.get("invoiceInvoices") or [])
+            )
+            doc = docs[0] if docs and isinstance(docs[0], dict) else {}
+            cust = doc.get("customer") if isinstance(doc.get("customer"), dict) else {}
+
+            cid = cust.get("id") or tx.get("customer_id")
+            if cid is None:
+                continue
+            cid_int = int(cid)
+
+            cname = (
+                cust.get("full_name")
+                or f"{cust.get('first_name') or ''} {cust.get('last_name') or ''}".strip()
+                or f"Cliente #{cid_int}"
+            )
+            cident = str(cust.get("identification") or "").strip()
+
+            item_name = (item.get("name") or "").strip() or "Ítem"
+            if svc_q_norm and svc_q_norm not in _norm_q(item_name):
+                continue
+
+            item_type = (
+                "Servicio"
+                if item.get("is_service")
+                else ("Producto" if item.get("is_product") else "Otro")
+            )
+            staff_name = (
+                staff.get("full_name")
+                or f"{staff.get('first_name') or ''} {staff.get('last_name') or ''}".strip()
+            )
+            tx_date = str(doc.get("date") or tx.get("date") or "")
+            doc_num = str(doc.get("full_consecutive") or tx.get("f_cons") or tx.get("consecutive") or "")
+            amount = float(row.get("total_sales") or row.get("net_sales") or row.get("gross_sales") or 0)
+            qty = float(row.get("quantity") or 1)
+
+            b = buckets.get(cid_int)
+            if b is None:
+                b = {
+                    "customer_id": cid_int,
+                    "customer_name": cname,
+                    "customer_identification": cident,
+                    "total_spent": 0.0,
+                    "items_count": 0.0,
+                    "transaction_ids": set(),
+                    "first_visit": tx_date,
+                    "last_visit": tx_date,
+                    "specialists": set(),
+                    "service_counter": Counter(),
+                    "items": [],
+                }
+                buckets[cid_int] = b
+
+            b["total_spent"] += amount
+            b["items_count"] += qty
+            if tx.get("id") is not None:
+                b["transaction_ids"].add(tx["id"])
+            if tx_date:
+                if not b["first_visit"] or tx_date < b["first_visit"]:
+                    b["first_visit"] = tx_date
+                if not b["last_visit"] or tx_date > b["last_visit"]:
+                    b["last_visit"] = tx_date
+            if staff_name:
+                b["specialists"].add(staff_name)
+            b["service_counter"][item_name] += qty
+            b["items"].append(
+                {
+                    "date": tx_date,
+                    "document": doc_num,
+                    "item_name": item_name,
+                    "item_type": item_type,
+                    "staff_name": staff_name,
+                    "quantity": int(qty) if qty.is_integer() else round(qty, 2),
+                    "amount": round(amount, 2),
+                }
+            )
+
+        filtered: list[dict[str, Any]] = []
+        for b in buckets.values():
+            total_val = round(b["total_spent"], 2)
+            if total_val < float(min_total or 0):
+                continue
+            if max_total is not None and total_val > float(max_total):
+                continue
+            filtered.append(b)
+
+        filtered.sort(key=lambda x: x["total_spent"], reverse=True)
+
+        if not hasattr(self, "_customer_contact_cache"):
+            self._customer_contact_cache: dict[int, dict[str, str]] = {}
+
+        if enrich_phones and filtered:
+            to_lookup = [
+                b for b in filtered[:150]
+                if b["customer_id"] not in self._customer_contact_cache and b["customer_id"] != 1
+            ]
+
+            def _lookup_phone(bucket: dict[str, Any]) -> tuple[int, dict[str, str]]:
+                q = bucket["customer_identification"] or bucket["customer_name"]
+                if not q:
+                    return bucket["customer_id"], {}
+                try:
+                    matches = self.search_customers(q, limit=5, location_id=loc_id, register_id=reg_id)
+                    picked = next(
+                        (m for m in matches if m.get("id") == bucket["customer_id"]),
+                        matches[0] if matches else None,
+                    )
+                    if picked and picked.get("cellphone"):
+                        ind = str(picked.get("indicator") or "57").strip() or "57"
+                        raw_cp = str(picked.get("cellphone") or "").strip()
+                        return bucket["customer_id"], {
+                            "cellphone": f"+{ind} {raw_cp}" if raw_cp else "",
+                            "cellphone_raw": raw_cp,
+                            "whatsapp_url": _format_whatsapp_url(ind, raw_cp) or "",
+                            "email": str(picked.get("email") or ""),
+                        }
+                except Exception:
+                    pass
+                return bucket["customer_id"], {}
+
+            if to_lookup:
+                with ThreadPoolExecutor(max_workers=8) as pool_ex:
+                    for cid_res, info in pool_ex.map(_lookup_phone, to_lookup):
+                        if info:
+                            self._customer_contact_cache[cid_res] = info
+
+        customers_out: list[dict[str, Any]] = []
+        total_sales_sum = 0.0
+        for b in filtered:
+            cid_int = b["customer_id"]
+            contact = self._customer_contact_cache.get(cid_int, {})
+            services = [
+                {"name": name, "count": int(cnt) if cnt == int(cnt) else round(cnt, 2)}
+                for name, cnt in b["service_counter"].most_common()
+            ]
+            items_sorted = sorted(b["items"], key=lambda it: it["date"] or "", reverse=True)
+            total_val = round(b["total_spent"], 2)
+            total_sales_sum += total_val
+
+            customers_out.append(
+                {
+                    "customer_id": cid_int,
+                    "customer_name": b["customer_name"],
+                    "customer_identification": b["customer_identification"],
+                    "cellphone": contact.get("cellphone", ""),
+                    "cellphone_raw": contact.get("cellphone_raw", ""),
+                    "whatsapp_url": contact.get("whatsapp_url", ""),
+                    "email": contact.get("email", ""),
+                    "first_visit": b["first_visit"],
+                    "last_visit": b["last_visit"],
+                    "transaction_count": len(b["transaction_ids"]),
+                    "items_count": int(b["items_count"])
+                    if b["items_count"] == int(b["items_count"])
+                    else round(b["items_count"], 2),
+                    "services": services,
+                    "services_summary": ", ".join(
+                        f"{s['name']} ({s['count']})" if s["count"] > 1 else s["name"]
+                        for s in services
+                    ),
+                    "specialists": sorted(b["specialists"]),
+                    "total_spent": total_val,
+                    "items": items_sorted,
+                }
+            )
+
+        return {
+            "date_from": date_from,
+            "date_to": date_to,
+            "location_id": loc_id,
+            "total_customers": len(customers_out),
+            "total_sales": round(total_sales_sum, 2),
+            "raw_items_count": len(raw_details),
+            "customers": customers_out,
         }
 
     @staticmethod

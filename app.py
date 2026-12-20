@@ -1082,3 +1082,45 @@ def get_latest_daily_income(
             "message": "Aún no se ha ejecutado una validación programada de cierre del día.",
         }
     return {"has_snapshot": True, "scheduler_enabled": DAILY_INCOME_CHECK_ENABLED, **snap}
+
+
+@app.get("/api/reports/sales-by-customer")
+def get_sales_by_customer_report(
+    date_from: str = Query(..., alias="from"),
+    date_to: str | None = Query(default=None, alias="to"),
+    location_id: int | None = Query(default=None),
+    min_total: float = Query(default=0),
+    max_total: float | None = Query(default=None),
+    service: str = Query(default=""),
+    enrich_phones: bool = Query(default=True),
+    x_internal_key: str | None = Header(default=None, alias="X-Internal-Key"),
+    x_lizto_session: str | None = Header(default=None, alias="X-Lizto-Session"),
+) -> dict[str, Any]:
+    _verify_internal_key(x_internal_key)
+    lizto_client, _cache_scope = _resolve_session(x_lizto_session)
+    loc = _resolve_location(location_id, lizto_client)
+    d_from = _validate_iso_date(date_from, "from")
+    d_to = _validate_iso_date(date_to or d_from, "to")
+    if d_from > d_to:
+        raise HTTPException(
+            status_code=400, detail="La fecha 'Desde' no puede ser posterior a la fecha 'Hasta'."
+        )
+
+    try:
+        data = lizto_client.get_sales_by_customer(
+            date_from=d_from,
+            date_to=d_to,
+            location_id=loc.id,
+            register_id=loc.register_id,
+            min_total=min_total,
+            max_total=max_total,
+            service_query=service,
+            enrich_phones=enrich_phones,
+        )
+        return {**data, "location_name": loc.name}
+    except LiztoAuthError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except LiztoError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Error consultando ventas por cliente: {exc}") from exc
