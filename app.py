@@ -1043,6 +1043,11 @@ def subtrack_inventory_stock(
         raise HTTPException(status_code=500, detail=f"Error descontando stock en Lizto: {exc}") from exc
 
 
+_income_cache: dict[tuple[int, int, str, str, bool], tuple[float, dict[str, Any]]] = {}
+_income_inflight: dict[tuple[int, int, str, str, bool], dict[str, Any]] = {}
+_income_cache_lock = threading.Lock()
+
+
 @app.get("/api/reports/cash-register-income")
 def get_cash_register_income(
     date_param: str | None = Query(default=None, alias="date"),
@@ -1050,6 +1055,7 @@ def get_cash_register_income(
     date_to: str | None = Query(default=None, alias="to"),
     location_id: int | None = Query(default=None),
     only_positive: bool = Query(default=True),
+    refresh: bool = Query(default=False),
     x_internal_key: str | None = Header(default=None, alias="X-Internal-Key"),
     x_lizto_session: str | None = Header(default=None, alias="X-Lizto-Session"),
 ) -> dict[str, Any]:
@@ -1065,20 +1071,63 @@ def get_cash_register_income(
         )
 
     loc = _resolve_location(location_id, lizto_client)
+    cache_key = (int(loc.id), int(loc.register_id), d_from, d_to, bool(only_positive))
+    ttl_seconds = 180 if d_to >= today_co else 900
+
+    wait_entry = None
+    is_owner = False
+
+    with _income_cache_lock:
+        if not refresh:
+            cached = _income_cache.get(cache_key)
+            if cached and (time.time() - cached[0]) < ttl_seconds:
+                return cached[1]
+        if cache_key in _income_inflight:
+            wait_entry = _income_inflight[cache_key]
+        else:
+            wait_entry = {"event": threading.Event(), "data": None, "error": None}
+            _income_inflight[cache_key] = wait_entry
+            is_owner = True
+
+    if not is_owner:
+        wait_entry["event"].wait(timeout=60)
+        if wait_entry["error"] is not None:
+            err = wait_entry["error"]
+            if isinstance(err, HTTPException):
+                raise err
+            raise HTTPException(status_code=502, detail=str(err))
+        if wait_entry["data"] is not None:
+            return wait_entry["data"]
+        raise HTTPException(status_code=504, detail="Tiempo de espera agotado consultando Lizto.")
+
     try:
-        return lizto_client.get_cash_register_income(
+        data = lizto_client.get_cash_register_income(
             date_from=d_from,
             date_to=d_to,
             location_id=loc.id,
             register_id=loc.register_id,
             only_positive=only_positive,
         )
+        with _income_cache_lock:
+            _income_cache[cache_key] = (time.time(), data)
+        wait_entry["data"] = data
+        return data
     except LiztoAuthError as exc:
-        raise HTTPException(status_code=401, detail=str(exc)) from exc
+        err = HTTPException(status_code=401, detail=str(exc))
+        wait_entry["error"] = err
+        raise err from exc
     except LiztoError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        err = HTTPException(status_code=502, detail=str(exc))
+        wait_entry["error"] = err
+        raise err from exc
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Error consultando ingresos de caja: {exc}") from exc
+        err = HTTPException(status_code=500, detail=f"Error consultando ingresos de caja: {exc}")
+        wait_entry["error"] = err
+        raise err from exc
+    finally:
+        wait_entry["event"].set()
+        with _income_cache_lock:
+            _income_inflight.pop(cache_key, None)
 
 
 @app.get("/api/reports/cash-register-income/latest")

@@ -8,10 +8,15 @@ import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 import unicodedata
 from urllib.parse import unquote
+try:
+    from zoneinfo import ZoneInfo
+    _CO_TZ = ZoneInfo("America/Bogota")
+except Exception:
+    _CO_TZ = timezone(timedelta(hours=-5))
 
 import requests
 from bs4 import BeautifulSoup
@@ -1183,7 +1188,11 @@ class LiztoClient:
     ) -> dict[str, Any]:
         loc_id = location_id if location_id is not None else self.default_location_id
         reg_id = register_id if register_id is not None else self.default_register_id
-        use_date = date_str or datetime.now().strftime("%Y-%m-%d")
+        now_co = datetime.now(_CO_TZ)
+        if date_str:
+            use_date = date_str if " " in date_str else f"{date_str} {now_co.strftime('%H:%M:%S')}"
+        else:
+            use_date = now_co.strftime("%Y-%m-%d %H:%M:%S")
 
         # Resolve last_cost if not provided
         resolved_cost = cost
@@ -1414,6 +1423,8 @@ class LiztoClient:
             "raw": result,
         }
 
+    _pending_income_ruuids: dict[tuple[int, int, str, str], tuple[str, float]] = {}
+
     def get_cash_register_income(
         self,
         date_from: str,
@@ -1421,7 +1432,7 @@ class LiztoClient:
         location_id: int | None = None,
         register_id: int | None = None,
         only_positive: bool = True,
-        poll_timeout_seconds: int = 25,
+        poll_timeout_seconds: int = 50,
     ) -> dict[str, Any]:
         """Fetch daily income breakdown by payment account from salesMovementCashRegister."""
         loc_id = location_id if location_id is not None else self.default_location_id
@@ -1435,37 +1446,80 @@ class LiztoClient:
             "location_id": loc_id,
             "register_id": reg_id,
         }
-        payload = self._api_get(
-            "/api/v1/reports/salesMovementCashRegister",
-            params=base_params,
-            location_id=loc_id,
-            register_id=reg_id,
-        )
-        result = (payload.get("data") or {}).get("result") or {}
+        pending_key = (int(loc_id), int(reg_id), d_from, d_to)
+        ready_data = None
 
-        # Lizto queues this report asynchronously; poll with ruuid until data.details arrives.
-        if result.get("queued"):
-            ruuid = ((result.get("reportQueued") or {}).get("report_uuid")) or ""
-            if not ruuid:
-                raise LiztoError("Lizto encoló el reporte sin report_uuid.")
-            deadline = time.time() + max(5, poll_timeout_seconds)
-            ready_data = None
-            while time.time() < deadline:
-                time.sleep(1.5)
+        # Reuse an in-flight ruuid if a previous poll timed out within the last 5 minutes
+        prev = self._pending_income_ruuids.get(pending_key)
+        if prev and (time.time() - prev[1]) < 300:
+            prev_ruuid = prev[0]
+            try:
                 poll_payload = self._api_get(
                     "/api/v1/reports/salesMovementCashRegister",
-                    params={**base_params, "ruuid": ruuid},
+                    params={**base_params, "ruuid": prev_ruuid},
                     location_id=loc_id,
                     register_id=reg_id,
                 )
                 poll_res = (poll_payload.get("data") or {}).get("result") or {}
                 if isinstance(poll_res, dict) and isinstance(poll_res.get("data"), dict):
                     ready_data = poll_res["data"]
-                    break
-            if ready_data is None:
-                raise LiztoError("El reporte de caja en Lizto tardó demasiado en generarse.")
-        else:
-            ready_data = result.get("data") if isinstance(result.get("data"), dict) else result
+                    self._pending_income_ruuids.pop(pending_key, None)
+            except Exception:
+                self._pending_income_ruuids.pop(pending_key, None)
+
+        if ready_data is None:
+            payload = self._api_get(
+                "/api/v1/reports/salesMovementCashRegister",
+                params=base_params,
+                location_id=loc_id,
+                register_id=reg_id,
+            )
+            result = (payload.get("data") or {}).get("result") or {}
+
+            # Lizto queues this report asynchronously; poll with ruuid until data.details arrives.
+            if result.get("queued"):
+                ruuid = ((result.get("reportQueued") or {}).get("report_uuid")) or ""
+                if not ruuid:
+                    raise LiztoError("Lizto encoló el reporte sin report_uuid.")
+                self._pending_income_ruuids[pending_key] = (ruuid, time.time())
+                started_at = time.time()
+                deadline = started_at + max(5, poll_timeout_seconds)
+                last_s3_error = None
+                while time.time() < deadline:
+                    time.sleep(2.0)
+                    try:
+                        poll_payload = self._api_get(
+                            "/api/v1/reports/salesMovementCashRegister",
+                            params={**base_params, "ruuid": ruuid},
+                            location_id=loc_id,
+                            register_id=reg_id,
+                        )
+                    except LiztoError as poll_err:
+                        err_txt = str(poll_err)
+                        if "File not found at path" in err_txt or "(S3)" in err_txt:
+                            last_s3_error = err_txt
+                            # S3 file may take a few seconds to appear; keep polling up to 25s
+                            if (time.time() - started_at) < 25:
+                                continue
+                            self._pending_income_ruuids.pop(pending_key, None)
+                            raise LiztoError(
+                                "Lizto aún no ha terminado de guardar el reporte en S3. Intenta de nuevo en unos segundos."
+                            ) from poll_err
+                        self._pending_income_ruuids.pop(pending_key, None)
+                        raise
+                    poll_res = (poll_payload.get("data") or {}).get("result") or {}
+                    if isinstance(poll_res, dict) and isinstance(poll_res.get("data"), dict):
+                        ready_data = poll_res["data"]
+                        self._pending_income_ruuids.pop(pending_key, None)
+                        break
+                if ready_data is None:
+                    if last_s3_error:
+                        self._pending_income_ruuids.pop(pending_key, None)
+                    raise LiztoError(
+                        "El reporte de caja en Lizto aún se está generando en segundo plano. Intenta de nuevo en unos segundos."
+                    )
+            else:
+                ready_data = result.get("data") if isinstance(result.get("data"), dict) else result
 
         details = (ready_data or {}).get("details") or []
         loc_row = next(
