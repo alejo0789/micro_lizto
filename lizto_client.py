@@ -1190,9 +1190,9 @@ class LiztoClient:
         reg_id = register_id if register_id is not None else self.default_register_id
         now_co = datetime.now(_CO_TZ)
         if date_str:
-            use_date = date_str if " " in date_str else f"{date_str} {now_co.strftime('%H:%M:%S')}"
+            use_date = str(date_str).strip().split(" ")[0]
         else:
-            use_date = now_co.strftime("%Y-%m-%d %H:%M:%S")
+            use_date = now_co.strftime("%Y-%m-%d")
 
         # Resolve last_cost if not provided
         resolved_cost = cost
