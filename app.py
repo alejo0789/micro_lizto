@@ -1261,3 +1261,80 @@ def get_sales_by_customer_report(
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Error consultando ventas por cliente: {exc}") from exc
+
+
+@app.get("/api/datasheet-templates")
+def get_datasheet_templates(
+    search: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=100),
+    x_internal_key: str | None = Header(default=None, alias="X-Internal-Key"),
+    x_lizto_session: str | None = Header(default=None, alias="X-Lizto-Session"),
+) -> dict[str, Any]:
+    _verify_internal_key(x_internal_key)
+    lizto_client, _ = _resolve_session(x_lizto_session)
+    try:
+        items = lizto_client.get_datasheet_templates(search=search, limit=limit)
+        return {"count": len(items), "items": items}
+    except LiztoAuthError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except LiztoError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Error consultando fichas técnicas en Lizto: {exc}") from exc
+
+
+@app.get("/api/customers/{customer_id}/datasheets")
+def get_customer_datasheets(
+    customer_id: int,
+    page: int = Query(default=1, ge=1),
+    x_internal_key: str | None = Header(default=None, alias="X-Internal-Key"),
+    x_lizto_session: str | None = Header(default=None, alias="X-Lizto-Session"),
+) -> dict[str, Any]:
+    _verify_internal_key(x_internal_key)
+    lizto_client, _ = _resolve_session(x_lizto_session)
+    try:
+        items = lizto_client.get_customer_datasheets(customer_id=customer_id, page=page)
+        return {"count": len(items), "items": items}
+    except LiztoAuthError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except LiztoError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Error consultando historial de fichas del cliente: {exc}") from exc
+
+
+class SendDatasheetPayload(BaseModel):
+    template_id: int
+    customer_id: int
+    destination: str = ""
+    location_id: int | None = None
+    send_by: str = "WHATSAPP"
+    indicator: str = "57"
+    iso2: str = "co"
+
+
+@app.post("/api/datasheet-templates/send")
+def send_datasheet_link(
+    payload: SendDatasheetPayload,
+    x_internal_key: str | None = Header(default=None, alias="X-Internal-Key"),
+    x_lizto_session: str | None = Header(default=None, alias="X-Lizto-Session"),
+) -> dict[str, Any]:
+    _verify_internal_key(x_internal_key)
+    lizto_client, _ = _resolve_session(x_lizto_session)
+    loc = _resolve_location(payload.location_id, lizto_client)
+    try:
+        return lizto_client.send_datasheet_link(
+            template_id=payload.template_id,
+            customer_id=payload.customer_id,
+            destination=payload.destination,
+            location_id=loc.id,
+            send_by=payload.send_by,
+            indicator=payload.indicator,
+            iso2=payload.iso2,
+        )
+    except LiztoAuthError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except LiztoError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Error generando enlace de ficha técnica: {exc}") from exc

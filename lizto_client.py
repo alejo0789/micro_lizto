@@ -1266,6 +1266,8 @@ class LiztoClient:
                 for it in pm_items:
                     if isinstance(it, dict) and it.get("active", True):
                         pay_methods.append({"id": it.get("id"), "name": (it.get("name") or "").strip(), "slug": it.get("slug") or ""})
+        except LiztoAuthError:
+            raise
         except Exception:
             pass
 
@@ -1281,6 +1283,8 @@ class LiztoClient:
             for it in vc_items:
                 if isinstance(it, dict):
                     voucher_categories.append({"id": it.get("id"), "name": (it.get("name") or "").strip()})
+        except LiztoAuthError:
+            raise
         except Exception:
             pass
 
@@ -1300,6 +1304,8 @@ class LiztoClient:
                     "state": st.get("state") or ("OPEN" if st.get("is_open") else "CLOSED"),
                     "date": st.get("date"),
                 }
+        except LiztoAuthError:
+            raise
         except Exception:
             pass
 
@@ -1561,6 +1567,122 @@ class LiztoClient:
             "net_total": round(net_total, 2),
             "accounts_count": len(accounts),
             "accounts": accounts,
+        }
+
+    def get_datasheet_templates(
+        self,
+        search: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """Fetch active datasheet (Ficha Técnica) templates from Lizto."""
+        query_obj: dict[str, Any] = {
+            "_c": {"byDatasheetTypeDT": []},
+            "active": {"eq": True},
+            "_limit": max(1, min(int(limit or 50), 100)),
+        }
+        if search and search.strip():
+            query_obj["customer__datasheet_template.title"] = {"like": f"%{search.strip()}%"}
+
+        payload = self._api_get(
+            "/api/v1/customers/datasheetTemplate",
+            params={"query": json.dumps(query_obj)},
+        )
+        items = ((payload.get("data") or {}).get("result") or {}).get("items") or []
+        out: list[dict[str, Any]] = []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            raw_url = str(it.get("short_url_datasheet_template") or "").strip()
+            if raw_url and not raw_url.startswith("http"):
+                short_url = f"https://{raw_url}"
+            else:
+                short_url = raw_url
+            out.append(
+                {
+                    "id": it.get("id"),
+                    "uuid": it.get("uuid"),
+                    "title": (it.get("title") or "").strip(),
+                    "subtitle": it.get("subtitle"),
+                    "datasheet_type": it.get("datasheet_type") or "DT",
+                    "consent_send_by": it.get("consent_send_by") or "WHATSAPP",
+                    "short_url": short_url,
+                    "active": bool(it.get("active", True)),
+                }
+            )
+        out.sort(key=lambda x: x["title"].lower())
+        return out
+
+    def get_customer_datasheets(
+        self,
+        customer_id: int,
+        page: int = 1,
+    ) -> list[dict[str, Any]]:
+        """Fetch customer's datasheet history from Lizto."""
+        payload = self._api_get(
+            f"/api/v1/customers/{int(customer_id)}/datasheets/history",
+            params={"page": max(1, int(page or 1))},
+        )
+        items = ((payload.get("data") or {}).get("result") or {}).get("items") or []
+        out: list[dict[str, Any]] = []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            tpl = it.get("template") or {}
+            loc = it.get("location") or {}
+            out.append(
+                {
+                    "id": it.get("id"),
+                    "consecutive": it.get("consecutive"),
+                    "customer_id": it.get("customer_id"),
+                    "template_id": it.get("template_id") or tpl.get("id"),
+                    "template_title": (tpl.get("title") or "").strip(),
+                    "state": it.get("state") or "",
+                    "date": it.get("date") or "",
+                    "location_id": it.get("location_id") or loc.get("id"),
+                    "location_name": (loc.get("name") or "").strip(),
+                }
+            )
+        return out
+
+    def send_datasheet_link(
+        self,
+        template_id: int,
+        customer_id: int,
+        destination: str = "",
+        location_id: int | None = None,
+        send_by: str = "WHATSAPP",
+        indicator: str = "57",
+        iso2: str = "co",
+    ) -> dict[str, Any]:
+        """Generate a personalized datasheet short link for a specific customer and location."""
+        loc_id = location_id if location_id is not None else self.default_location_id
+        digits = re.sub(r"\D+", "", str(destination or ""))
+        if len(digits) > 10 and digits.startswith(str(indicator)):
+            digits = digits[len(str(indicator)):]
+        body = {
+            "template_id": int(template_id),
+            "location_id": int(loc_id),
+            "customer_id": int(customer_id),
+            "send_by": str(send_by or "WHATSAPP"),
+            "destination": digits,
+            "contact_cellphone_indicator": str(indicator or "57"),
+            "contact_cellphone_ind_iso2": str(iso2 or "co"),
+        }
+        payload = self._api_post(
+            f"/api/v1/customers/datasheet/templates/{int(template_id)}/send",
+            json_body=body,
+            location_id=loc_id,
+        )
+        res = ((payload.get("data") or {}).get("result") or {})
+        raw_url = str(res.get("short_url") or "").strip()
+        if not raw_url:
+            raise LiztoError("Lizto no devolvió el enlace corto de la ficha técnica.")
+        short_url = raw_url if raw_url.startswith("http") else f"https://{raw_url}"
+        return {
+            "short_url": short_url,
+            "template_id": int(template_id),
+            "customer_id": int(customer_id),
+            "location_id": int(loc_id),
         }
 
     def get_staff(
