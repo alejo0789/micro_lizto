@@ -1569,6 +1569,96 @@ class LiztoClient:
             "accounts": accounts,
         }
 
+    def get_cash_register_movements(
+        self,
+        date_from: str,
+        date_to: str | None = None,
+        location_id: int | None = None,
+        pay_method_slug: str = "transferencia-bancolombia",
+        report_type: str = "incomes",
+    ) -> dict[str, Any]:
+        """Fetch individual income movements for a location from detailsSalesMovementCashRegister."""
+        loc_id = location_id if location_id is not None else self.default_location_id
+        d_from = date_from
+        d_to = date_to or date_from
+
+        payload = self._api_get(
+            "/api/v1/reports/detailsSalesMovementCashRegister",
+            params={
+                "report_type": report_type,
+                "location_id": int(loc_id),
+                "from": d_from,
+                "to": d_to,
+            },
+            location_id=loc_id,
+        )
+        details = ((payload.get("data") or {}).get("result") or {}).get("details") or []
+        detail_key = f"detail_{pay_method_slug}"
+
+        movements: list[dict[str, Any]] = []
+        total_amount = 0.0
+        for row in details:
+            if not isinstance(row, dict):
+                continue
+            if row.get("canceled_username"):
+                continue
+
+            amt = float(row.get(detail_key) or 0)
+            if amt <= 0:
+                continue
+
+            doc_label = ""
+            if isinstance(row.get("electronic_invoice"), dict):
+                ei = row["electronic_invoice"]
+                fc = ei.get("full_consecutive") or ei.get("consecutive") or ""
+                doc_label = f"Factura Electronica {fc}".strip()
+            elif isinstance(row.get("invoice"), dict):
+                inv = row["invoice"]
+                fc = inv.get("full_consecutive") or inv.get("consecutive") or ""
+                doc_label = f"Factura {fc}".strip()
+            elif isinstance(row.get("receipt"), dict):
+                rec = row["receipt"]
+                fc = rec.get("full_consecutive") or rec.get("consecutive") or ""
+                doc_label = f"Recibo {fc}".strip()
+            elif isinstance(row.get("voucher_receipt"), dict):
+                vr = row["voucher_receipt"]
+                fc = vr.get("full_consecutive") or vr.get("consecutive") or ""
+                doc_label = f"Bono {fc}".strip()
+            else:
+                fc = row.get("full_consecutive") or row.get("consecutive") or row.get("id") or ""
+                doc_label = f"Movimiento {fc}".strip()
+
+            verif_codes = []
+            for p in row.get("payments") or []:
+                if isinstance(p, dict) and p.get("payment_verification_code"):
+                    code = str(p["payment_verification_code"]).strip()
+                    if code and code not in verif_codes:
+                        verif_codes.append(code)
+
+            total_amount += amt
+            movements.append(
+                {
+                    "id": row.get("id"),
+                    "date": row.get("date") or "",
+                    "document": doc_label,
+                    "amount": round(amt, 2),
+                    "total_transaction": round(float(row.get("total") or amt), 2),
+                    "verification_code": ", ".join(verif_codes),
+                    "state": row.get("state") or "",
+                }
+            )
+
+        movements.sort(key=lambda m: m["date"])
+        return {
+            "from": d_from,
+            "to": d_to,
+            "location_id": int(loc_id),
+            "pay_method_slug": pay_method_slug,
+            "count": len(movements),
+            "total": round(total_amount, 2),
+            "movements": movements,
+        }
+
     def get_datasheet_templates(
         self,
         search: str | None = None,

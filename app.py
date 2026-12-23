@@ -1130,6 +1130,43 @@ def get_cash_register_income(
             _income_inflight.pop(cache_key, None)
 
 
+@app.get("/api/reports/cash-register-movements")
+def get_cash_register_movements(
+    date_param: str | None = Query(default=None, alias="date"),
+    date_from: str | None = Query(default=None, alias="from"),
+    date_to: str | None = Query(default=None, alias="to"),
+    location_id: int | None = Query(default=None),
+    pay_method_slug: str = Query(default="transferencia-bancolombia"),
+    x_internal_key: str | None = Header(default=None, alias="X-Internal-Key"),
+    x_lizto_session: str | None = Header(default=None, alias="X-Lizto-Session"),
+) -> dict[str, Any]:
+    _verify_internal_key(x_internal_key)
+    lizto_client, _ = _resolve_session(x_lizto_session)
+
+    today_co = _colombia_today_iso()
+    d_from = _validate_iso_date(date_from or date_param or today_co, "from")
+    d_to = _validate_iso_date(date_to or date_param or d_from, "to")
+    if d_from > d_to:
+        raise HTTPException(
+            status_code=400, detail="La fecha 'Desde' no puede ser posterior a la fecha 'Hasta'."
+        )
+
+    loc = _resolve_location(location_id, lizto_client)
+    try:
+        return lizto_client.get_cash_register_movements(
+            date_from=d_from,
+            date_to=d_to,
+            location_id=loc.id,
+            pay_method_slug=pay_method_slug,
+        )
+    except LiztoAuthError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except LiztoError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Error consultando movimientos de caja: {exc}") from exc
+
+
 @app.get("/api/reports/cash-register-income/latest")
 def get_latest_daily_income(
     x_internal_key: str | None = Header(default=None, alias="X-Internal-Key"),
