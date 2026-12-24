@@ -1635,12 +1635,36 @@ class LiztoClient:
                     if code and code not in verif_codes:
                         verif_codes.append(code)
 
+            customer_name = ""
+            for src in (
+                row,
+                row.get("electronic_invoice"),
+                row.get("invoice"),
+                row.get("receipt"),
+                row.get("voucher_receipt"),
+            ):
+                if not isinstance(src, dict):
+                    continue
+                cust = src.get("customer")
+                if isinstance(cust, dict):
+                    full = f"{cust.get('name') or ''} {cust.get('last_name') or ''}".strip()
+                    if full:
+                        customer_name = full
+                        break
+                for key in ("customer_name", "client_name", "customer_full_name"):
+                    if src.get(key):
+                        customer_name = str(src[key]).strip()
+                        break
+                if customer_name:
+                    break
+
             total_amount += amt
             movements.append(
                 {
                     "id": row.get("id"),
                     "date": row.get("date") or "",
                     "document": doc_label,
+                    "customer_name": customer_name,
                     "amount": round(amt, 2),
                     "total_transaction": round(float(row.get("total") or amt), 2),
                     "verification_code": ", ".join(verif_codes),
