@@ -1569,6 +1569,65 @@ class LiztoClient:
             "accounts": accounts,
         }
 
+    def _fetch_transaction_customer_map(
+        self,
+        location_id: int,
+        date_from: str,
+        date_to: str,
+    ) -> dict[int, str]:
+        """Map Lizto transaction_id -> customer full_name from transactions/history endpoints."""
+        tx_map: dict[int, str] = {}
+        endpoints = (
+            ("/api/v1/transactions/receipts", "only_date", {"gte": date_from, "lte": date_to}),
+            ("/api/v1/transactions/voucher_receipts", "only_date", {"gte": date_from, "lte": date_to}),
+            ("/api/v1/transactions/invoices", "only_date", {"gte": date_from, "lte": date_to}),
+            ("/api/v1/invoices", "date", {"gte": date_from, "s": "date", "lte": date_to}),
+        )
+
+        for ep, date_key, date_filter in endpoints:
+            page = 1
+            per_page = 200
+            while True:
+                query_obj = {
+                    "_with": ["customer"],
+                    "location_id": {"eq": int(location_id)},
+                    date_key: date_filter,
+                    "_forPage": {"page": page, "per": per_page},
+                }
+                try:
+                    payload = self._api_get(
+                        ep,
+                        params={"query": json.dumps(query_obj)},
+                        location_id=location_id,
+                    )
+                except Exception:
+                    break
+
+                result = (payload.get("data") or {}).get("result") or {}
+                items = result.get("items") or []
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    tid = item.get("transaction_id")
+                    cust = item.get("customer") or {}
+                    full_name = (
+                        cust.get("full_name")
+                        or " ".join(
+                            p for p in (cust.get("first_name"), cust.get("middle_name"), cust.get("last_name")) if p
+                        ).strip()
+                        or cust.get("commercial_name")
+                        or ""
+                    ).strip()
+                    if tid and full_name and int(tid) not in tx_map:
+                        tx_map[int(tid)] = full_name
+
+                total_count = int(result.get("count") or len(items))
+                if len(items) < per_page or page * per_page >= total_count or page >= 10:
+                    break
+                page += 1
+
+        return tx_map
+
     def get_cash_register_movements(
         self,
         date_from: str,
@@ -1594,6 +1653,7 @@ class LiztoClient:
         )
         details = ((payload.get("data") or {}).get("result") or {}).get("details") or []
         detail_key = f"detail_{pay_method_slug}"
+        tx_customer_map = self._fetch_transaction_customer_map(int(loc_id), d_from, d_to)
 
         movements: list[dict[str, Any]] = []
         total_amount = 0.0
@@ -1607,26 +1667,38 @@ class LiztoClient:
             if amt <= 0:
                 continue
 
+            tx_id: int | None = None
             doc_label = ""
             if isinstance(row.get("electronic_invoice"), dict):
                 ei = row["electronic_invoice"]
                 fc = ei.get("full_consecutive") or ei.get("consecutive") or ""
                 doc_label = f"Factura Electronica {fc}".strip()
+                if ei.get("transaction_id"):
+                    tx_id = int(ei["transaction_id"])
             elif isinstance(row.get("invoice"), dict):
                 inv = row["invoice"]
                 fc = inv.get("full_consecutive") or inv.get("consecutive") or ""
                 doc_label = f"Factura {fc}".strip()
+                if inv.get("transaction_id"):
+                    tx_id = int(inv["transaction_id"])
             elif isinstance(row.get("receipt"), dict):
                 rec = row["receipt"]
                 fc = rec.get("full_consecutive") or rec.get("consecutive") or ""
                 doc_label = f"Recibo {fc}".strip()
+                if rec.get("transaction_id"):
+                    tx_id = int(rec["transaction_id"])
             elif isinstance(row.get("voucher_receipt"), dict):
                 vr = row["voucher_receipt"]
                 fc = vr.get("full_consecutive") or vr.get("consecutive") or ""
                 doc_label = f"Bono {fc}".strip()
+                if vr.get("transaction_id"):
+                    tx_id = int(vr["transaction_id"])
             else:
                 fc = row.get("full_consecutive") or row.get("consecutive") or row.get("id") or ""
                 doc_label = f"Movimiento {fc}".strip()
+
+            if tx_id is None and row.get("is_transaction") and row.get("id"):
+                tx_id = int(row["id"])
 
             verif_codes = []
             for p in row.get("payments") or []:
@@ -1662,6 +1734,8 @@ class LiztoClient:
             movements.append(
                 {
                     "id": row.get("id"),
+                    "transaction_id": tx_id,
+                    "customer_name": tx_customer_map.get(tx_id, "") if tx_id else "",
                     "date": row.get("date") or "",
                     "document": doc_label,
                     "customer_name": customer_name,
