@@ -1735,10 +1735,9 @@ class LiztoClient:
                 {
                     "id": row.get("id"),
                     "transaction_id": tx_id,
-                    "customer_name": tx_customer_map.get(tx_id, "") if tx_id else "",
+                    "customer_name": (tx_customer_map.get(tx_id, "") if tx_id else "") or customer_name,
                     "date": row.get("date") or "",
                     "document": doc_label,
-                    "customer_name": customer_name,
                     "amount": round(amt, 2),
                     "total_transaction": round(float(row.get("total") or amt), 2),
                     "verification_code": ", ".join(verif_codes),
