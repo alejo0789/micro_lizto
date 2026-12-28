@@ -1247,9 +1247,16 @@ class LiztoClient:
             pm_items = (((pm_payload.get("data") or {}).get("result") or {}).get("items")) or []
             allowed_slugs = {
                 "transferencia-bancolombia": ("Bancolombia", 0),
+                "method_transfer": ("Bancolombia", 0),
                 "nequi": ("Nequi", 1),
+                "method_nequi": ("Nequi", 1),
                 "cash": ("Efectivo", 2),
                 "addi": ("Addi", 3),
+                "credit_card": ("Tarjeta de Crédito", 4),
+                "debit": ("Tarjeta de Débito", 5),
+                "sistecredito": ("Sistecredito", 6),
+                "daviplata": ("Daviplata", 7),
+                "method_daviplata": ("Daviplata", 7),
             }
             filtered: list[tuple[int, dict[str, Any]]] = []
             for it in pm_items:
