@@ -1175,8 +1175,9 @@ class LiztoClient:
         products.sort(key=lambda p: p["name"].lower())
         return products
 
-    def subtrack_product_stock(
+    def _adjust_product_stock(
         self,
+        action: str,
         product_id: int,
         quantity: float,
         annotations: str = "",
@@ -1194,7 +1195,7 @@ class LiztoClient:
         else:
             use_date = now_co.strftime("%Y-%m-%d")
 
-        # Resolve last_cost if not provided
+        # Resolve avg_unit_cost if not provided
         resolved_cost = cost
         if resolved_cost is None:
             try:
@@ -1204,6 +1205,7 @@ class LiztoClient:
             except Exception:
                 resolved_cost = 0.0
 
+        default_note = "Ingreso por remisión CRM" if action == "add" else "Uso interno CRM"
         body: dict[str, Any] = {
             "date": use_date,
             "code_movement_type": int(code_movement_type),
@@ -1212,7 +1214,7 @@ class LiztoClient:
                 {
                     "quantity": float(quantity),
                     "cost": float(resolved_cost or 0),
-                    "annotations": (annotations or "Uso interno CRM").strip(),
+                    "annotations": (annotations or default_note).strip(),
                     "product_id": int(product_id),
                 }
             ],
@@ -1220,13 +1222,58 @@ class LiztoClient:
         if self._user_id is not None:
             body["user_id"] = int(self._user_id)
 
-        resp = self._api_post(
-            f"/api/v1/products/{int(product_id)}/stock/subtrack",
+        return self._api_post(
+            f"/api/v1/products/{int(product_id)}/stock/{action}",
             json_body=body,
             location_id=loc_id,
             register_id=reg_id,
         )
-        return resp
+
+    def subtrack_product_stock(
+        self,
+        product_id: int,
+        quantity: float,
+        annotations: str = "",
+        cost: float | None = None,
+        code_movement_type: int = 201,
+        date_str: str | None = None,
+        location_id: int | None = None,
+        register_id: int | None = None,
+    ) -> dict[str, Any]:
+        return self._adjust_product_stock(
+            "subtrack",
+            product_id=product_id,
+            quantity=quantity,
+            annotations=annotations,
+            cost=cost,
+            code_movement_type=code_movement_type,
+            date_str=date_str,
+            location_id=location_id,
+            register_id=register_id,
+        )
+
+    def add_product_stock(
+        self,
+        product_id: int,
+        quantity: float,
+        annotations: str = "",
+        cost: float | None = None,
+        code_movement_type: int = 108,
+        date_str: str | None = None,
+        location_id: int | None = None,
+        register_id: int | None = None,
+    ) -> dict[str, Any]:
+        return self._adjust_product_stock(
+            "add",
+            product_id=product_id,
+            quantity=quantity,
+            annotations=annotations,
+            cost=cost,
+            code_movement_type=code_movement_type,
+            date_str=date_str,
+            location_id=location_id,
+            register_id=register_id,
+        )
 
     def get_billing_meta(
         self,
