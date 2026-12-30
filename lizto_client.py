@@ -550,6 +550,57 @@ class LiztoClient:
 
         raise LiztoError("No se pudo completar la petición POST a Lizto.")
 
+    def _api_put(
+        self,
+        path: str,
+        json_body: dict[str, Any] | None = None,
+        location_id: int | None = None,
+        register_id: int | None = None,
+    ) -> dict[str, Any]:
+        loc_id = location_id if location_id is not None else self.default_location_id
+        reg_id = register_id if register_id is not None else self.default_register_id
+        self._ensure_session(location_id=loc_id, register_id=reg_id)
+
+        url = f"{self.base_url}{path}"
+        for attempt in range(2):
+            with self._lock:
+                resp = self._session.put(
+                    url,
+                    json=json_body or {},
+                    headers={**self._api_headers(), "Content-Type": "application/json"},
+                    timeout=self.timeout,
+                    allow_redirects=False,
+                )
+
+            if resp.status_code in (401, 419, 302) and attempt == 0:
+                self.login(location_id=loc_id, register_id=reg_id)
+                continue
+
+            if resp.status_code in (401, 419):
+                raise LiztoAuthError("La sesión de Lizto expiró y no se pudo renovar.")
+            if resp.status_code in (400, 422):
+                try:
+                    err_json = resp.json()
+                except Exception:
+                    err_json = {}
+                errors = err_json.get("errors")
+                err_msg = err_json.get("message") or f"Solicitud rechazada ({resp.status_code})."
+                if isinstance(errors, dict) and errors:
+                    parts = []
+                    for field, msgs in errors.items():
+                        txt = ", ".join(str(m) for m in msgs) if isinstance(msgs, list) else str(msgs)
+                        parts.append(f"{field}: {txt}")
+                    err_msg = f"{err_msg} ({'; '.join(parts)})"
+                raise LiztoError(err_msg)
+
+            resp.raise_for_status()
+            payload = resp.json()
+            if isinstance(payload, dict) and payload.get("ok") is False:
+                raise LiztoError(payload.get("message") or "Error devuelto por la API de Lizto.")
+            return payload
+
+        raise LiztoError("No se pudo completar la petición PUT a Lizto.")
+
     def search_customers(
         self,
         search: str,
@@ -841,9 +892,19 @@ class LiztoClient:
                     working_staff.append(s)
 
         # 2. Parse all events (reservations by calendar_id + blocks by block_time_staff[].staff_id)
-        events_by_staff: dict[int, list[dict[str, str]]] = {}
+        events_by_staff: dict[int, list[dict[str, Any]]] = {}
 
-        def _add_ev(sid: int, ev_start_hm: str, ev_end_hm: str, title: str, kind: str) -> None:
+        def _add_ev(
+            sid: int,
+            ev_start_hm: str,
+            ev_end_hm: str,
+            title: str,
+            kind: str,
+            reservation_id: int | None = None,
+            detail_id: int | None = None,
+            state_id: int | None = None,
+            state_name: str = "",
+        ) -> None:
             if len(ev_start_hm) < 5 or len(ev_end_hm) < 5:
                 return
             if ev_start_hm == "00:00" and ev_end_hm == "00:00":
@@ -854,6 +915,10 @@ class LiztoClient:
                     "end": ev_end_hm[:5],
                     "title": title,
                     "kind": kind,
+                    "reservation_id": reservation_id,
+                    "detail_id": detail_id,
+                    "state_id": state_id,
+                    "state_name": state_name,
                 }
             )
 
@@ -890,7 +955,23 @@ class LiztoClient:
                     if mapped_sid is not None:
                         s_hm = str(ev.get("start") or "")[:5]
                         e_hm = str(ev.get("end") or "")[:5]
-                        _add_ev(mapped_sid, s_hm, e_hm, ev_title, "reservation")
+                        detail = ev.get("detail") if isinstance(ev.get("detail"), dict) else {}
+                        res_obj = detail.get("reservation") if isinstance(detail.get("reservation"), dict) else {}
+                        st_obj = res_obj.get("state") if isinstance(res_obj.get("state"), dict) else {}
+                        raw_state_id = res_obj.get("state_id") or ev.get("state_id")
+                        raw_res_id = res_obj.get("id") or detail.get("reservation_id")
+                        raw_det_id = detail.get("id")
+                        _add_ev(
+                            mapped_sid,
+                            s_hm,
+                            e_hm,
+                            ev_title,
+                            "reservation",
+                            reservation_id=int(raw_res_id) if raw_res_id is not None else None,
+                            detail_id=int(raw_det_id) if raw_det_id is not None else None,
+                            state_id=int(raw_state_id) if raw_state_id is not None else None,
+                            state_name=str(st_obj.get("name") or ""),
+                        )
 
         # 3. Compute overlap conflicts for each working specialist
         enriched: list[dict[str, Any]] = []
@@ -898,6 +979,8 @@ class LiztoClient:
             sid = int(s["id"])
             staff_events = sorted(events_by_staff.get(sid) or [], key=lambda e: e["start"])
             conflicts: list[str] = []
+            blocking_conflicts: list[str] = []
+            movable_reservations: list[dict[str, Any]] = []
             for ev in staff_events:
                 try:
                     ev_start = datetime.strptime(f"{date_str} {ev['start']}", "%Y-%m-%d %H:%M")
@@ -906,12 +989,37 @@ class LiztoClient:
                     continue
                 if req_start < ev_end and req_end > ev_start:
                     label = "Bloqueo" if ev["kind"] == "block" else ev["title"]
-                    conflicts.append(f"{ev['start']}-{ev['end']} ({label})")
+                    desc = f"{ev['start']}-{ev['end']} ({label})"
+                    conflicts.append(desc)
+                    # state_id 2 = Cita Confirmada, 6 = Cliente Llegó -> locked
+                    if (
+                        ev["kind"] == "reservation"
+                        and ev.get("reservation_id")
+                        and ev.get("detail_id")
+                        and ev.get("state_id") not in (2, 6)
+                    ):
+                        movable_reservations.append(
+                            {
+                                "reservation_id": ev["reservation_id"],
+                                "detail_id": ev["detail_id"],
+                                "state_id": ev.get("state_id"),
+                                "state_name": ev.get("state_name") or "",
+                                "start": ev["start"],
+                                "end": ev["end"],
+                                "title": ev["title"],
+                            }
+                        )
+                    else:
+                        blocking_conflicts.append(desc)
             enriched.append(
                 {
                     **s,
                     "available": len(conflicts) == 0,
                     "conflicts": conflicts,
+                    "movable_reservations": movable_reservations,
+                    "can_reassign_for_specific_request": (
+                        len(conflicts) > 0 and len(blocking_conflicts) == 0 and len(movable_reservations) > 0
+                    ),
                     "events": staff_events,
                 }
             )
@@ -1022,6 +1130,8 @@ class LiztoClient:
         price_value: float = 0,
         note: str = "",
         ignore_schedule: bool = False,
+        selected_for_customer: bool = False,
+        state_id: int | None = None,
         location_id: int | None = None,
         register_id: int | None = None,
     ) -> dict[str, Any]:
@@ -1039,7 +1149,7 @@ class LiztoClient:
             "from_plan": False,
             "from_combo": False,
             "combo_id": None,
-            "selected_for_customer": False,
+            "selected_for_customer": bool(selected_for_customer),
             "is_available_staff": True,
             "date": start_dt.strftime("%Y-%m-%d %H:%M:00"),
             "start": start_dt.strftime("%H:%M:00"),
@@ -1080,13 +1190,68 @@ class LiztoClient:
         result = (payload.get("data") or {}).get("result") or payload.get("data") or {}
         if not isinstance(result, dict):
             result = {}
+        new_id = result.get("id")
+        final_state_id = result.get("state_id")
+        if new_id and state_id is not None and int(state_id) != int(final_state_id or 1):
+            self.update_reservation_state(
+                reservation_id=int(new_id),
+                state_id=int(state_id),
+                location_id=loc_id,
+                register_id=register_id,
+            )
+            final_state_id = int(state_id)
         return {
-            "id": result.get("id"),
+            "id": new_id,
             "uuid": result.get("uuid"),
             "date": result.get("date") or date_str,
-            "state_id": result.get("state_id"),
+            "state_id": final_state_id,
             "raw": result,
         }
+
+    def change_reservation_staff(
+        self,
+        reservation_id: int,
+        detail_id: int,
+        staff_id: int = 1,
+        selected_for_customer: bool = False,
+        location_id: int | None = None,
+        register_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Reassign a reservation detail to another specialist (e.g. staff_id=1 Primero Disponible)."""
+        loc_id = location_id if location_id is not None else self.default_location_id
+        payload = self._api_post(
+            f"/api/v1/reservations/{int(reservation_id)}/change/staff",
+            json_body={
+                "detail_id": int(detail_id),
+                "staff_id": int(staff_id),
+                "selected_for_customer": bool(selected_for_customer),
+                "user_id": self._user_id,
+            },
+            location_id=loc_id,
+            register_id=register_id,
+        )
+        return (payload.get("data") or {}).get("result") or payload.get("data") or payload
+
+    def update_reservation_state(
+        self,
+        reservation_id: int,
+        state_id: int,
+        location_id: int | None = None,
+        register_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Update reservation state (e.g. state_id=2 'Cita Confirmada')."""
+        loc_id = location_id if location_id is not None else self.default_location_id
+        payload = self._api_put(
+            f"/api/v1/reservations/{int(reservation_id)}",
+            json_body={
+                "state_updated_from_calendar": True,
+                "state_id": int(state_id),
+                "user_id": self._user_id,
+            },
+            location_id=loc_id,
+            register_id=register_id,
+        )
+        return (payload.get("data") or {}).get("result") or payload.get("data") or payload
 
     def get_inventory_products(
         self,

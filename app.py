@@ -91,6 +91,20 @@ class CreateReservationPayload(BaseModel):
     price_value: float = 0
     note: str = ""
     ignore_schedule: bool = False
+    selected_for_customer: bool = False
+    state_id: int | None = None
+    location_id: int | None = None
+
+
+class ChangeReservationStaffPayload(BaseModel):
+    detail_id: int
+    staff_id: int = 1
+    selected_for_customer: bool = False
+    location_id: int | None = None
+
+
+class UpdateReservationStatePayload(BaseModel):
+    state_id: int
     location_id: int | None = None
 
 
@@ -802,6 +816,8 @@ def create_reservation(
             price_value=payload.price_value,
             note=payload.note,
             ignore_schedule=payload.ignore_schedule,
+            selected_for_customer=payload.selected_for_customer,
+            state_id=payload.state_id,
             location_id=loc.id,
             register_id=loc.register_id,
         )
@@ -812,6 +828,60 @@ def create_reservation(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Error creando cita en Lizto: {exc}") from exc
+
+
+@app.post("/api/reservations/{reservation_id}/change-staff")
+def change_reservation_staff(
+    reservation_id: int,
+    payload: ChangeReservationStaffPayload,
+    x_internal_key: str | None = Header(default=None, alias="X-Internal-Key"),
+    x_lizto_session: str | None = Header(default=None, alias="X-Lizto-Session"),
+) -> dict[str, Any]:
+    _verify_internal_key(x_internal_key)
+    lizto_client, _ = _resolve_session(x_lizto_session)
+    loc = _resolve_location(payload.location_id, lizto_client)
+    try:
+        result = lizto_client.change_reservation_staff(
+            reservation_id=reservation_id,
+            detail_id=payload.detail_id,
+            staff_id=payload.staff_id,
+            selected_for_customer=payload.selected_for_customer,
+            location_id=loc.id,
+            register_id=loc.register_id,
+        )
+        return {"location_id": loc.id, "reservation_id": reservation_id, "result": result}
+    except LiztoAuthError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except LiztoError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Error cambiando especialista en Lizto: {exc}") from exc
+
+
+@app.put("/api/reservations/{reservation_id}/state")
+def update_reservation_state(
+    reservation_id: int,
+    payload: UpdateReservationStatePayload,
+    x_internal_key: str | None = Header(default=None, alias="X-Internal-Key"),
+    x_lizto_session: str | None = Header(default=None, alias="X-Lizto-Session"),
+) -> dict[str, Any]:
+    _verify_internal_key(x_internal_key)
+    lizto_client, _ = _resolve_session(x_lizto_session)
+    loc = _resolve_location(payload.location_id, lizto_client)
+    try:
+        result = lizto_client.update_reservation_state(
+            reservation_id=reservation_id,
+            state_id=payload.state_id,
+            location_id=loc.id,
+            register_id=loc.register_id,
+        )
+        return {"location_id": loc.id, "reservation_id": reservation_id, "state_id": payload.state_id, "result": result}
+    except LiztoAuthError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except LiztoError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Error actualizando estado en Lizto: {exc}") from exc
 
 
 @app.get("/api/billing/meta")
